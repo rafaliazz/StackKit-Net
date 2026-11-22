@@ -1,0 +1,9 @@
+__pycache__/
+*.egg-info/
+.venv/
+dist/
+.engine/
+data/
+runs/
+*.pt
+*.onnx
