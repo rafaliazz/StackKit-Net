@@ -200,6 +200,8 @@ class Agent:
         keys, logits, _ = self.evaluate(position, self.placements(position))
         return dict(zip(keys, map(float, logits), strict=True))
 
+    __call__ = score  # the benchmark's agent interface is a plain callable
+
     def value(self, position: dict) -> float:
         """Position value: best candidate value (-inf if no legal placement)."""
         _, _, values = self.evaluate(position, self.placements(position))

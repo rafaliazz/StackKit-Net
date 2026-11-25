@@ -9,7 +9,8 @@ decisions (training-data spec). Split is by game seed (pack.is_val).
 
 Logs one JSON line per epoch to RUN/log.jsonl (val listwise KL, top-1 agreement with the
 teacher, mean teacher regret, value rank correlation, seconds per 1M positions, GPU memory)
-and saves RUN/model.pt (last) and RUN/best.pt (lowest val KL).
+and saves RUN/model.pt (last) and RUN/best.pt (lowest val KL). Stops early after --patience
+epochs without a new best val KL.
 
 Usage: python -m stackkit_net.train PACKED RUN [--channels 32] [--epochs 10] ...
 """
@@ -194,12 +195,13 @@ def parse(argv=None):
     ap.add_argument("--aux", type=float, default=0.0, help="aux-head loss weight (0 = no heads)")
     ap.add_argument("--no-dt", action="store_true", help="ablation: no D-T feature inputs")
     ap.add_argument("--target", choices=("soft", "argmax"), default="soft")
-    ap.add_argument("--tau", type=float, default=1.0, help="softmax temperature, rating units")
+    ap.add_argument("--tau", type=float, default=4.9, help="rating units; notes/label-noise.md")
     ap.add_argument("--rating-floor", type=float, default=-1000.0)
     ap.add_argument("--close-gap", type=float, default=5.0)
     ap.add_argument("--close-boost", type=float, default=2.0)
     ap.add_argument("--no-balance", action="store_true", help="uniform sampling")
     ap.add_argument("--epochs", type=int, default=10)
+    ap.add_argument("--patience", type=int, default=0, help="early stop; 0 = never")
     ap.add_argument("--epoch-size", type=int, help="positions per epoch (default: train size)")
     ap.add_argument(
         "--batch", type=int, default=256, help="positions per batch; 512 overflows 4 GB at 1M"
@@ -257,7 +259,7 @@ def main(argv=None) -> None:
     steps = a.epochs * -(-epoch_size // a.batch)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, steps)
     gen = torch.Generator(a.device).manual_seed(a.seed)
-    best = float("inf")
+    best, best_epoch = float("inf"), 0
     for epoch in range(1, a.epochs + 1):
         if a.device == "cuda":
             torch.cuda.reset_peak_memory_stats()
@@ -289,8 +291,10 @@ def main(argv=None) -> None:
         log.flush()
         M.save(net, a.run / "model.pt", epoch=epoch, metrics=row)
         if row["val_kl"] < best:
-            best = row["val_kl"]
+            best, best_epoch = row["val_kl"], epoch
             M.save(net, a.run / "best.pt", epoch=epoch, metrics=row)
+        elif a.patience and epoch - best_epoch >= a.patience:
+            break
 
 
 if __name__ == "__main__":

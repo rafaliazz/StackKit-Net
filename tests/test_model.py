@@ -58,6 +58,23 @@ def test_pack_round_trip(tmp_path):
     assert (torch_cells == np.unpackbits(d["bits"], axis=1).reshape(-1, 20, 10)).all()
 
 
+def test_benchmark_positions_are_left_out():
+    records, _, af = fake_records()
+    leak = records[5]
+    banned = {pack.position_key(leak["board"], leak["level"], leak["curPiece"], leak["nextPiece"])}
+    clean, _ = pack.pack_records(records, af)
+    arrays, stats = pack.pack_records(records, af, banned)
+    assert stats["benchmark"] == 1 and len(arrays["ncand"]) == len(clean["ncand"]) - 1
+    assert leak["move"] not in arrays["move"]
+
+
+@pytest.mark.engine
+def test_benchmark_keys_cover_both_sets():
+    keys = pack.benchmark_keys()
+    assert 300 < len(keys) <= 400  # 200 standard + 200 hard, some boards and pieces repeat
+    assert all(len(k[0]) == 200 for k in keys)
+
+
 def test_dt_features_known_boards():
     empty = np.zeros((1, 20), dtype=np.int64)
     f = dict(

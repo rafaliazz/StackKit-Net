@@ -3,10 +3,12 @@
 Every rated placement becomes a candidate: its resulting board (from the engine's afterstates
 driver, bit-packed to 25 bytes), lines cleared, Dellacherie-Thiery features and float16 rating.
 Positions point at their candidates through `ncand` (offsets = cumsum). Records without ratings
-(terminal or `hard`) are skipped.
+(terminal or `hard`) are skipped, and so is any record whose board, level and pieces match one of
+StackRabbit's benchmark positions (leakage check, task 2.4; counted as "benchmark").
 
 Output dir: chunk-NNNNN.npz files plus manifest.json (records consumed per source shard), so a
 rerun packs only records added since, and shards still being written are safe to read.
+Each run appends its stats to pack-log.jsonl.
 
 Usage: python -m stackkit_net.pack SRC DST     (SRC = a generate.py dataset dir)
 """
@@ -21,7 +23,7 @@ from pathlib import Path
 
 import numpy as np
 
-from stackkit_net.engine import Afterstates
+from stackkit_net.engine import Afterstates, decode_board, engine_dir
 from stackkit_net.generate import read_jsonl
 
 DT_NAMES = (
@@ -36,6 +38,7 @@ DT_NAMES = (
     "max_height",
 )
 COLS = 9 - np.arange(10)  # bit of each column in a 10-bit row
+BENCHMARKS = ("benchmark_positions.jsonl", "hard_benchmark_positions.jsonl")
 POS_FIELDS = ("seed", "move", "level", "lines", "cur", "next", "tlen", "height", "ncand")
 
 
@@ -108,15 +111,38 @@ def candidates(position: dict, placements: list) -> dict:
     }
 
 
-def pack_records(records, af: Afterstates) -> tuple[dict, dict]:
-    """Records -> (arrays, stats). Candidates = rated placements, in engine order."""
+def position_key(board: str, level: int, cur: int, nxt: int) -> tuple:
+    return board, level, cur, nxt
+
+
+def benchmark_keys(root: Path | None = None) -> set:
+    """Keys of StackRabbit's standard and hard benchmark positions (the oracle sets' boards)."""
+    keys = set()
+    for name in BENCHMARKS:
+        for line in open((root or engine_dir()) / "src" / "benchmark" / "data" / name):
+            r = json.loads(line)
+            if "board" in r:
+                keys.add(
+                    position_key(
+                        decode_board(r["board"]), r["level"], r["curPiece"], r["nextPiece"]
+                    )
+                )
+    return keys
+
+
+def pack_records(records, af: Afterstates, banned=frozenset()) -> tuple[dict, dict]:
+    """Records -> (arrays, stats). Candidates = rated placements, in engine order.
+    Records whose position_key is in `banned` (benchmark positions) are left out."""
     pos = {k: [] for k in POS_FIELDS}
     cand = {"bits": [], "cleared": [], "dt": [], "rating": []}
-    stats = {"records": 0, "skipped": 0, "unrated": 0, "missing": 0}
+    stats = {"records": 0, "skipped": 0, "benchmark": 0, "unrated": 0, "missing": 0}
     for r in records:
         stats["records"] += 1
         if not r["ratings"]:
             stats["skipped"] += 1
+            continue
+        if position_key(r["board"], r["level"], r["curPiece"], r["nextPiece"]) in banned:
+            stats["benchmark"] += 1
             continue
         placements = af(r["board"], r["level"], r["lines"], r["curPiece"], r["timeline"])
         keys = [p[0] for p in placements]
@@ -153,14 +179,16 @@ def pack(src: Path, dst: Path) -> dict:
     dst.mkdir(parents=True, exist_ok=True)
     mpath = dst / "manifest.json"
     manifest = json.loads(mpath.read_text()) if mpath.exists() else {}
-    total = {"records": 0, "skipped": 0, "unrated": 0, "missing": 0, "positions": 0}
+    total = {"records": 0, "skipped": 0, "benchmark": 0, "unrated": 0, "missing": 0}
+    total["positions"] = 0
+    banned = benchmark_keys()
     with Afterstates() as af:
         for shard in sorted(src.glob("labels-*.jsonl.gz")):
             done = manifest.get(shard.name, 0)
             records = list(islice(read_jsonl(shard), done, None))
             if not records:
                 continue
-            arrays, stats = pack_records(records, af)
+            arrays, stats = pack_records(records, af, banned)
             if len(arrays["ncand"]):
                 np.savez(dst / f"chunk-{len(list(dst.glob('chunk-*.npz'))):05d}.npz", **arrays)
             manifest[shard.name] = done + len(records)
@@ -196,7 +224,11 @@ def main(argv=None) -> None:
     a = ap.parse_args(argv)
     t0 = time.monotonic()
     stats = pack(a.src, a.dst)
-    print(json.dumps(stats | {"seconds": round(time.monotonic() - t0, 1)}))
+    stats |= {"seconds": round(time.monotonic() - t0, 1), "at": time.strftime("%Y-%m-%d %H:%M %z")}
+    stats["src"] = str(a.src.resolve())
+    with open(a.dst / "pack-log.jsonl", "a") as f:
+        f.write(json.dumps(stats) + "\n")
+    print(json.dumps(stats))
 
 
 if __name__ == "__main__":

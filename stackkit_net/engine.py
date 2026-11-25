@@ -190,12 +190,16 @@ class Server:
         return self._get("/precompute-sync?p=" + encode_request(**request, delim=","))
 
 
-def label_batch(pipes: list[str], timeout: float | None = None) -> list[dict]:
-    """GET_LOCK_VALUE_LOOKUP for each pipe string ("|"-delimited) via the label_batch driver."""
+def label_batch(
+    pipes: list[str], timeout: float | None = None, sequence_offset: int = 0
+) -> list[dict]:
+    """GET_LOCK_VALUE_LOOKUP for each pipe string ("|"-delimited) via the label_batch driver.
+    sequence_offset > 0 plays out from that row of the canonical piece-sequence batches
+    (independent of the default playouts)."""
     exe = binary("label_batch")
     try:
         out = subprocess.run(
-            [str(exe)],
+            [str(exe), str(sequence_offset)],
             input="\n".join(pipes) + "\n",
             capture_output=True,
             text=True,
