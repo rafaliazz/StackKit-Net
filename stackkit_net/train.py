@@ -201,7 +201,9 @@ def parse(argv=None):
     ap.add_argument("--no-balance", action="store_true", help="uniform sampling")
     ap.add_argument("--epochs", type=int, default=10)
     ap.add_argument("--epoch-size", type=int, help="positions per epoch (default: train size)")
-    ap.add_argument("--batch", type=int, default=512, help="positions per batch")
+    ap.add_argument(
+        "--batch", type=int, default=256, help="positions per batch; 512 overflows 4 GB at 1M"
+    )
     ap.add_argument("--lr", type=float, default=2e-3)
     ap.add_argument("--weight-decay", type=float, default=1e-4)
     ap.add_argument("--val-frac", type=float, default=0.05)
