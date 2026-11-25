@@ -25,3 +25,17 @@ run if the stamp does not match the pinned commit. Tests marked `engine` are ski
 exists; CI never builds the engine.
 
 See [LICENSING.md](LICENSING.md) for StackRabbit's licence status.
+
+## Oracle benchmark
+
+```sh
+uv run python -m stackkit_net.bench --agent depth0 --set standard   # or --set hard / both
+uv run python -m stackkit_net.bench --agent mypkg.policy:agent --set both
+```
+
+Scores an agent (see `stackkit_net/bench/agent.py` for the interface) against StackRabbit's
+published oracle positions, with the depth-0 and live StackRabbit baselines on the same
+positions, and writes a JSON report to `runs/bench/`. The published oracle ratings come from
+StackRabbit `677afdf`, not the pinned engine; every report says so. Equal-precision re-rating
+of under-sampled choices is not available yet (`--rerate` is a no-op): such choices are
+counted in `n_undersampled`.
