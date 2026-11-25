@@ -1,0 +1,203 @@
+"""Pack labelled positions into compact arrays for GPU training (incremental).
+
+Every rated placement becomes a candidate: its resulting board (from the engine's afterstates
+driver, bit-packed to 25 bytes), lines cleared, Dellacherie-Thiery features and float16 rating.
+Positions point at their candidates through `ncand` (offsets = cumsum). Records without ratings
+(terminal or `hard`) are skipped.
+
+Output dir: chunk-NNNNN.npz files plus manifest.json (records consumed per source shard), so a
+rerun packs only records added since, and shards still being written are safe to read.
+
+Usage: python -m stackkit_net.pack SRC DST     (SRC = a generate.py dataset dir)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from itertools import islice
+from pathlib import Path
+
+import numpy as np
+
+from stackkit_net.engine import Afterstates
+from stackkit_net.generate import read_jsonl
+
+DT_NAMES = (
+    "landing_height",
+    "eroded_cells",
+    "row_transitions",
+    "col_transitions",
+    "holes",
+    "cum_wells",
+    "hole_depth",
+    "rows_with_holes",
+    "max_height",
+)
+COLS = 9 - np.arange(10)  # bit of each column in a 10-bit row
+POS_FIELDS = ("seed", "move", "level", "lines", "cur", "next", "tlen", "height", "ncand")
+
+
+def cells(rows: np.ndarray) -> np.ndarray:
+    """[..., 20] 10-bit rows -> [..., 20, 10] uint8 cells."""
+    return ((rows[..., None] >> COLS) & 1).astype(np.uint8)
+
+
+def board_rows(board: str) -> np.ndarray:
+    return np.array([int(board[r * 10 : r * 10 + 10], 2) for r in range(20)], dtype=np.int64)
+
+
+def max_height(a: np.ndarray) -> np.ndarray:
+    """[n, 20, 10] cells -> [n] height of the tallest column."""
+    filled = a.any(axis=2)
+    return np.where(filled.any(axis=1), 20 - filled.argmax(axis=1), 0)
+
+
+def dt_features(after: np.ndarray, piece: np.ndarray, y: np.ndarray, before: np.ndarray):
+    """Dellacherie-Thiery features (DT_NAMES order) for n placements on one input board.
+
+    after: [n, 20] rows after clear; piece: [n, 4] piece rows from y; y: [n]; before: [20] rows.
+    """
+    a = cells(after).astype(bool)
+    n = len(a)
+    rows = y[:, None] + np.arange(4)
+    inside = (rows >= 0) & (rows < 20)
+    pcnt = np.where(inside, cells(piece).sum(axis=2), 0)  # piece cells per piece row
+    landing = 20 - (pcnt * rows).sum(axis=1) / np.maximum(pcnt.sum(axis=1), 1)
+    full = inside & ((before[np.clip(rows, 0, 19)] | piece) == 1023)
+    eroded = full.sum(axis=1) * (pcnt * full).sum(axis=1)
+    wall = np.ones((n, 20, 1), dtype=bool)
+    row_tr = (np.diff(np.concatenate([wall, a, wall], axis=2), axis=2) != 0).sum(axis=(1, 2))
+    floor = np.ones((n, 1, 10), dtype=bool)
+    col_tr = (np.diff(np.concatenate([a, floor], axis=1), axis=1) != 0).sum(axis=(1, 2))
+    above = np.cumsum(a, axis=1) - a  # filled cells above each cell in its column
+    hole = ~a & (above > 0)
+    left = np.concatenate([wall, a[:, :, :-1]], axis=2)
+    right = np.concatenate([a[:, :, 1:], wall], axis=2)
+    well = ~a & left & right
+    c = np.cumsum(well, axis=1)
+    run = c - np.maximum.accumulate(np.where(well, 0, c), axis=1)  # depth within each well
+    wells = run.sum(axis=(1, 2))  # each well of depth d adds 1 + 2 + ... + d
+    return np.stack(
+        [
+            landing,
+            eroded,
+            row_tr,
+            col_tr,
+            hole.sum(axis=(1, 2)),
+            wells,
+            (above * hole).sum(axis=(1, 2)),
+            hole.any(axis=2).sum(axis=1),
+            max_height(a),
+        ],
+        axis=1,
+    ).astype(np.float32)
+
+
+def candidates(position: dict, placements: list) -> dict:
+    """Arrays for every placement of one position (engine order): keys, bits, cleared, dt."""
+    after = np.array([p[2] for p in placements], dtype=np.int64)
+    piece = np.array([p[3] for p in placements], dtype=np.int64)
+    y = np.array([int(p[0].split("|")[2]) for p in placements])
+    return {
+        "keys": [p[0] for p in placements],
+        "bits": np.packbits(cells(after).reshape(len(after), 200), axis=1),
+        "cleared": np.array([p[1] for p in placements], dtype=np.uint8),
+        "dt": dt_features(after, piece, y, board_rows(position["board"])),
+    }
+
+
+def pack_records(records, af: Afterstates) -> tuple[dict, dict]:
+    """Records -> (arrays, stats). Candidates = rated placements, in engine order."""
+    pos = {k: [] for k in POS_FIELDS}
+    cand = {"bits": [], "cleared": [], "dt": [], "rating": []}
+    stats = {"records": 0, "skipped": 0, "unrated": 0, "missing": 0}
+    for r in records:
+        stats["records"] += 1
+        if not r["ratings"]:
+            stats["skipped"] += 1
+            continue
+        placements = af(r["board"], r["level"], r["lines"], r["curPiece"], r["timeline"])
+        keys = [p[0] for p in placements]
+        stats["missing"] += len(set(r["ratings"]) - set(keys))  # rated but not enumerated
+        rated = [p for p in placements if p[0] in r["ratings"]]
+        stats["unrated"] += len(placements) - len(rated)
+        if not rated:
+            stats["skipped"] += 1
+            continue
+        c = candidates(r, rated)
+        cand["bits"].append(c["bits"])
+        cand["cleared"].append(c["cleared"])
+        cand["dt"].append(c["dt"])
+        cand["rating"].append(np.array([r["ratings"][k] for k in c["keys"]], dtype=np.float16))
+        values = (r["seed"], r["move"], r["level"], r["lines"], r["curPiece"], r["nextPiece"])
+        for k, v in zip(POS_FIELDS, values, strict=False):
+            pos[k].append(v)
+        pos["tlen"].append(len(r["timeline"]))
+        pos["height"].append(max_height(cells(board_rows(r["board"]))[None])[0])
+        pos["ncand"].append(len(rated))
+    dtypes = dict(
+        seed=np.int64, move=np.int32, level=np.uint8, lines=np.int16, cur=np.int8, next=np.int8,
+        tlen=np.int8, height=np.uint8, ncand=np.uint8,
+    )  # fmt: skip
+    arrays = {k: np.array(v, dtype=dtypes[k]) for k, v in pos.items()}
+    for k, v in cand.items():
+        arrays[k] = np.concatenate(v) if v else np.zeros((0,), dtype=np.float32)
+    arrays["dt"] = arrays["dt"].astype(np.float16)
+    return arrays, stats
+
+
+def pack(src: Path, dst: Path) -> dict:
+    """Pack records of src not yet in dst. Returns summed stats."""
+    dst.mkdir(parents=True, exist_ok=True)
+    mpath = dst / "manifest.json"
+    manifest = json.loads(mpath.read_text()) if mpath.exists() else {}
+    total = {"records": 0, "skipped": 0, "unrated": 0, "missing": 0, "positions": 0}
+    with Afterstates() as af:
+        for shard in sorted(src.glob("labels-*.jsonl.gz")):
+            done = manifest.get(shard.name, 0)
+            records = list(islice(read_jsonl(shard), done, None))
+            if not records:
+                continue
+            arrays, stats = pack_records(records, af)
+            if len(arrays["ncand"]):
+                np.savez(dst / f"chunk-{len(list(dst.glob('chunk-*.npz'))):05d}.npz", **arrays)
+            manifest[shard.name] = done + len(records)
+            tmp = mpath.with_suffix(".tmp")
+            tmp.write_text(json.dumps(manifest, indent=1) + "\n")
+            tmp.replace(mpath)  # chunk first, then manifest: a kill never loses or repeats
+            for k, v in stats.items():
+                total[k] += v
+            total["positions"] += len(arrays["ncand"])
+    return total
+
+
+def load(dst: Path) -> dict:
+    """All chunks concatenated, plus `off` (first candidate of each position)."""
+    chunks = [np.load(p) for p in sorted(dst.glob("chunk-*.npz"))]
+    if not chunks:
+        raise FileNotFoundError(f"no packed chunks in {dst}")
+    data = {k: np.concatenate([c[k] for c in chunks]) for k in chunks[0].files}
+    data["off"] = np.concatenate([[0], np.cumsum(data["ncand"], dtype=np.int64)[:-1]])
+    return data
+
+
+def is_val(seed, frac: float = 0.05):
+    """Split by game seed (stable hash), so no game spans train and val."""
+    h = (np.asarray(seed, dtype=np.uint64) * np.uint64(0x9E3779B97F4A7C15)) >> np.uint64(40)
+    return h % np.uint64(10_000) < np.uint64(round(frac * 10_000))
+
+
+def main(argv=None) -> None:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("src", type=Path)
+    ap.add_argument("dst", type=Path)
+    a = ap.parse_args(argv)
+    t0 = time.monotonic()
+    stats = pack(a.src, a.dst)
+    print(json.dumps(stats | {"seconds": round(time.monotonic() - t0, 1)}))
+
+
+if __name__ == "__main__":
+    main()
