@@ -15,6 +15,7 @@ Output dir (one round per dir, frozen in config.json):
 Rerunning a command resumes it: finished games and labelled positions are skipped.
 
 Usage: python -m stackkit_net.dagger play OUT --checkpoint CKPT [--round 1] [--budget N]
+                                       [--height-at-least H]
        python -m stackkit_net.dagger label OUT [--workers 2]
        python -m stackkit_net.dagger status OUT
 """
@@ -290,6 +291,9 @@ def main(argv=None) -> None:
     ap.add_argument("--checkpoint", type=Path, help="play, new round only")
     ap.add_argument("--round", type=int, default=1, help="play, new round only")
     ap.add_argument("--budget", type=int, default=30_000, help="play, new round only")
+    ap.add_argument(
+        "--height-at-least", type=int, default=QUERY_RULE["height_at_least"], help="play, new round"
+    )
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--workers", type=int, default=2)
     a = ap.parse_args(argv)
@@ -297,7 +301,8 @@ def main(argv=None) -> None:
         if not a.checkpoint:
             sys.exit("a new round needs --checkpoint")
         a.out.mkdir(parents=True, exist_ok=True)
-        cfg = round_config(a.round, a.checkpoint, a.budget, QUERY_RULE)
+        rule = QUERY_RULE | {"height_at_least": a.height_at_least}
+        cfg = round_config(a.round, a.checkpoint, a.budget, rule)
         (a.out / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
     if a.cmd == "status":
         return status(a.out)
