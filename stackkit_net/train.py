@@ -179,6 +179,15 @@ def build(a, dt_mean, dt_std):
     )  # fmt: skip
 
 
+def cap_gpu_memory(gb: float) -> None:
+    """Cap PyTorch's CUDA cache. Every batch has a different candidate count, so the caching
+    allocator fragments and keeps reserving. On Windows the driver backs whatever exceeds VRAM
+    with host RAM (sysmem fallback), which grew training to ~13 GB of host commit on a 4 GB card.
+    Under the cap the allocator frees cached blocks and retries instead."""
+    total = torch.cuda.get_device_properties(0).total_memory
+    torch.cuda.set_per_process_memory_fraction(min(1.0, gb * 2**30 / total))
+
+
 def parse(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("packed", type=Path, nargs="+", help="packed dirs, e.g. teacher + DAgger")
@@ -212,12 +221,17 @@ def parse(argv=None):
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--fp32", action="store_true", help="no bf16 autocast")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument(
+        "--gpu-mem-gb", type=float, default=3.5, help="cap on the CUDA cache; see cap_gpu_memory"
+    )
     return ap.parse_args(argv)
 
 
 def main(argv=None) -> None:
     a = parse(argv)
     torch.manual_seed(a.seed)
+    if a.device == "cuda":
+        cap_gpu_memory(a.gpu_mem_gb)
     a.run.mkdir(parents=True, exist_ok=True)
     d = load(*a.packed)
     val = is_val(d["seed"], a.val_frac)
