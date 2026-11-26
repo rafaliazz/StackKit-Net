@@ -248,3 +248,35 @@ class Afterstates:
         if "error" in out:
             raise EngineError(f"afterstates: {out['error']}")
         return [tuple(c) for c in out["c"]]
+
+
+class LabelBatch:
+    """A long-lived label_batch process: call with one pipe string, get its record.
+    Use as a context manager. Not thread-safe."""
+
+    def __enter__(self) -> LabelBatch:
+        self.proc = subprocess.Popen(
+            [str(binary("label_batch"))],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.proc.stdin.close()
+        self.proc.wait()
+
+    def __call__(self, pipe: str) -> dict:
+        self.proc.stdin.write(pipe + "\n")
+        r = json.loads(self.proc.stdout.readline() or '{"error":"label_batch exited"}')
+        if "error" in r:
+            raise EngineError(f"label_batch: {r['error']}")
+        return r
+
+
+def depth0_ratings(lb: LabelBatch, board, level, lines, cur, nxt, timeline) -> dict[str, float]:
+    """StackRabbit's depth-0 (eval only, no playouts) rating of every first placement, at full
+    breadth, the same key set as the bulk labels."""
+    return lb(encode_request(board, level, lines, cur, nxt, timeline, 0, 0, 1156))["ratings"]

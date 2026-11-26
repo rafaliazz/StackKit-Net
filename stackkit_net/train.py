@@ -89,6 +89,11 @@ class Data:
             setattr(self, k, t(d[k][idx], torch.long))
         for k in ("bits", "cleared", "dt", "rating"):
             setattr(self, k, t(d[k][cmask]))
+        self.d0 = None
+        if "depth0" in d:  # depth-0 rating minus the position's best depth-0 rating
+            d0 = d["depth0"].astype(np.float32)
+            gap = d0 - np.repeat(np.maximum.reduceat(d0, d["off"].astype(np.int64)), d["ncand"])
+            self.d0 = t(gap[cmask].astype(np.float16))
         self.cmax = int(d["ncand"].max())
         self.ar = torch.arange(self.cmax, device=device)
 
@@ -101,7 +106,8 @@ class Data:
         )
         rating = torch.full(mask.shape, -torch.inf, device=p.device)
         rating[mask] = self.rating[ci].float()
-        return M.unpack_boards(self.bits[ci]), feats, self.dt[ci], rating, mask
+        d0 = self.d0[ci] if self.d0 is not None else None
+        return M.unpack_boards(self.bits[ci]), feats, self.dt[ci], d0, rating, mask
 
 
 def spread(x, mask, fill=-torch.inf):
@@ -111,8 +117,8 @@ def spread(x, mask, fill=-torch.inf):
 
 
 def losses(net, batch, a):
-    boards, feats, dt, rating, mask = batch
-    logits, vout, aux = net(boards, feats, dt)
+    boards, feats, dt, d0, rating, mask = batch
+    logits, vout, aux = net(boards, feats, dt, d0)
     target = policy_target(rating, mask, a.tau, a.rating_floor, a.target == "argmax")
     out = {"kl": listwise_kl(spread(logits, mask), target, mask)}
     total = out["kl"]
@@ -146,9 +152,9 @@ def evaluate(net, data: Data, a) -> dict:
     values, ratings = [], []
     for s in range(0, data.n, a.batch):
         p = torch.arange(s, min(s + a.batch, data.n), device=data.ar.device)
-        boards, feats, dt, rating, mask = data.batch(p)
+        boards, feats, dt, d0, rating, mask = data.batch(p)
         with autocast(a):
-            logits, vout, _ = net(boards, feats, dt)
+            logits, vout, _ = net(boards, feats, dt, d0)
         lp = spread(logits, mask)
         target = policy_target(rating, mask, a.tau, a.rating_floor, a.target == "argmax")
         kl += float(listwise_kl(lp, target, mask)) * len(p)
@@ -175,7 +181,7 @@ def build(a, dt_mean, dt_std):
         return M.LinearDT(dt_mean, dt_std)
     return M.Net(
         a.channels, a.blocks, a.hidden, a.bins, a.vmin, a.vmax, a.value, not a.no_dt, a.aux > 0,
-        dt_mean, dt_std,
+        dt_mean, dt_std, a.depth0,
     )  # fmt: skip
 
 
@@ -194,6 +200,10 @@ def parse(argv=None):
     ap.add_argument("--value-weight", type=float, default=0.5)
     ap.add_argument("--aux", type=float, default=0.0, help="aux-head loss weight (0 = no heads)")
     ap.add_argument("--no-dt", action="store_true", help="ablation: no D-T feature inputs")
+    ap.add_argument(
+        "--depth0", choices=("input", "residual"), default="",
+        help="depth-0 rating gap per candidate as an input, or also as a residual logit term",
+    )  # fmt: skip
     ap.add_argument("--target", choices=("soft", "argmax"), default="soft")
     ap.add_argument("--tau", type=float, default=4.9, help="rating units; notes/label-noise.md")
     ap.add_argument("--rating-floor", type=float, default=-1000.0)
@@ -220,6 +230,8 @@ def main(argv=None) -> None:
     torch.manual_seed(a.seed)
     a.run.mkdir(parents=True, exist_ok=True)
     d = load(a.packed)
+    if a.depth0 and "depth0" not in d:
+        raise SystemExit(f"{a.packed} has no depth0 array; repack it (stackkit_net.pack)")
     val = is_val(d["seed"], a.val_frac)
     tr_idx, va_idx = np.flatnonzero(~val), np.flatnonzero(val)
     cand_tr = np.repeat(~val, d["ncand"])

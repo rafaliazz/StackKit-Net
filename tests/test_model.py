@@ -155,13 +155,19 @@ def test_model_shapes(value, vdim):
     assert lin_logits.shape == (m,)
 
 
-def _toy_training(device):
+def _toy_training(device, depth0=""):
     records, _, af = fake_records(80)
     d, _ = pack.pack_records(records, af)
     d["off"] = np.concatenate([[0], np.cumsum(d["ncand"])[:-1]])
+    if depth0:  # a noisy copy of the teacher's ratings
+        noise = np.random.default_rng(1).normal(0, 20, len(d["rating"]))
+        d["depth0"] = (d["rating"] + noise).astype(np.float16)
     data = train.Data(d, np.arange(len(d["ncand"])), device)
+    if depth0:
+        gaps = data.d0.float()
+        assert (gaps <= 0).all() and (gaps == 0).sum() >= data.n  # each position's best is 0
     a = train.parse(["x", "y", "--device", device])
-    net = M.Net(channels=8, blocks=1, bins=16).to(device)
+    net = M.Net(channels=8, blocks=1, bins=16, depth0=depth0).to(device)
     opt = torch.optim.Adam(net.parameters(), lr=1e-2)
     p = torch.arange(data.n, device=device)
     first = None
@@ -177,8 +183,9 @@ def _toy_training(device):
     return first, float(loss)
 
 
-def test_training_reduces_loss_on_toy_data():
-    first, last = _toy_training("cpu")
+@pytest.mark.parametrize("depth0", ["", "input", "residual"])
+def test_training_reduces_loss_on_toy_data(depth0):
+    first, last = _toy_training("cpu", depth0)
     assert last < first
 
 
@@ -208,9 +215,10 @@ def test_afterstates_match_engine_labels_and_boards():
 
 
 @pytest.mark.engine
-def test_agent_scores_only_legal_placements_deterministically(tmp_path):
+@pytest.mark.parametrize("depth0", ["", "residual"])
+def test_agent_scores_only_legal_placements_deterministically(tmp_path, depth0):
     torch.manual_seed(0)
-    M.save(M.Net(channels=8, blocks=1, bins=16), tmp_path / "m.pt")
+    M.save(M.Net(channels=8, blocks=1, bins=16, depth0=depth0), tmp_path / "m.pt")
     agent = M.Agent(tmp_path / "m.pt")
     try:
         pos = {"board": EMPTY, "level": 19, "lines": 0, "cur_piece": 2, "next_piece": 4}
