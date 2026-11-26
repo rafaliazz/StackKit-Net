@@ -12,7 +12,7 @@ teacher, mean teacher regret, value rank correlation, seconds per 1M positions, 
 and saves RUN/model.pt (last) and RUN/best.pt (lowest val KL). Stops early after --patience
 epochs without a new best val KL.
 
-Usage: python -m stackkit_net.train PACKED RUN [--channels 32] [--epochs 10] ...
+Usage: python -m stackkit_net.train PACKED [PACKED ...] RUN [--channels 32] [--epochs 10] ...
 """
 
 from __future__ import annotations
@@ -181,7 +181,7 @@ def build(a, dt_mean, dt_std):
 
 def parse(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("packed", type=Path)
+    ap.add_argument("packed", type=Path, nargs="+", help="packed dirs, e.g. teacher + DAgger")
     ap.add_argument("run", type=Path)
     ap.add_argument("--arch", choices=M.ARCHS, default="net")
     ap.add_argument("--channels", type=int, default=32)
@@ -219,7 +219,7 @@ def main(argv=None) -> None:
     a = parse(argv)
     torch.manual_seed(a.seed)
     a.run.mkdir(parents=True, exist_ok=True)
-    d = load(a.packed)
+    d = load(*a.packed)
     val = is_val(d["seed"], a.val_frac)
     tr_idx, va_idx = np.flatnonzero(~val), np.flatnonzero(val)
     cand_tr = np.repeat(~val, d["ncand"])
@@ -232,6 +232,9 @@ def main(argv=None) -> None:
         "positions": {"train": len(tr_idx), "val": len(va_idx)},
         "games": {"train": len(np.unique(d["seed"][~val])), "val": len(np.unique(d["seed"][val]))},
         "candidates": int(d["ncand"].sum()),
+        "positions_by_round": {
+            str(r): int(n) for r, n in zip(*np.unique(d["round"], return_counts=True), strict=True)
+        },
         "rating_gap_quantiles": {
             str(q): round(float(np.quantile(finite, q)), 2) for q in (0.1, 0.25, 0.5, 0.75, 0.9)
         },

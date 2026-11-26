@@ -12,9 +12,8 @@
 // NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
 // PERFORMANCE OF THIS SOFTWARE.
 //
-// afterstates.cpp: legal placements and their resulting boards, from StackRabbit's own move
-// search (fastMoveSearch, tap mode, as GET_LOCK_VALUE_LOOKUP uses) and lock/clear code
-// (getNewBoardAndLinesCleared). The engine state is set up as in mainProcess.
+// afterstates.cpp: legal placements and their resulting boards (placements.hpp), one position
+// per line.
 // Reads one line per position on stdin: board(200 chars 0/1)|level|lines|curPiece|timeline
 // Writes one JSON line per input, flushed per line:
 //   {"c":[["rot|x|y",linesCleared,[20 rows after clear],[4 piece rows from y]],...]}
@@ -26,16 +25,10 @@
 //   g++ -O2 -std=c++17 -pthread -I<StackRabbit>/src afterstates.cpp -o afterstates
 
 #include "backend/main.cpp"
+#include "placements.hpp"
 #include <iostream>
 #include <sstream>
 #include <string>
-
-static std::string rows(const unsigned int *r, int n) {
-  std::string s = "[";
-  for (int i = 0; i < n; i++)
-    s += (i ? "," : "") + std::to_string(r[i] & FULL_ROW);
-  return s + "]";
-}
 
 int main() {
   std::string line;
@@ -53,38 +46,9 @@ int main() {
       std::cout << "{\"error\":\"expected board|level|lines|curPiece|timeline\"}" << std::endl;
       continue;
     }
-    GameState state = {{}, {}, 0, 0, std::stoi(lines), std::stoi(level)};
-    encodeBoard(line.c_str(), state.board);
-    getSurfaceArray(state.board, state.surfaceArray);
-    std::pair<int, float> holes = updateSurfaceAndHoles(state.surfaceArray, state.board, 9, false);
-    state.numTrueHoles = holes.first;
-    state.numPartialHoles = holes.second;
-    const char *tl = timeline.c_str();
-    const PieceRangeContext ranges[4] = {
-        getPieceRangeContext(tl, 1, true), getPieceRangeContext(tl, 1, false),
-        getPieceRangeContext(tl, 2, false), getPieceRangeContext(tl, 3, false)};
-    const EvalContext context = getEvalContext(state, ranges, false, SAFE);
-    holes = updateSurfaceAndHoles(state.surfaceArray, state.board,
-                                  context.countWellHoles ? -1 : context.wellColumn,
-                                  context.aiMode == DIG);
-    state.numTrueHoles = holes.first;
-    state.numPartialHoles = holes.second;
-
-    const Piece *piece = &PIECE_LIST[cur[0] - '0'];
-    std::vector<LockPlacement> placements;
-    fastMoveSearch(state, piece, context.pieceRangeContext.inputFrameTimeline, placements);
-    std::string out = "{\"c\":[";
-    for (size_t i = 0; i < placements.size(); i++) {
-      const LockPlacement &p = placements[i];
-      unsigned int after[20], pieceRows[4];
-      int cleared = getNewBoardAndLinesCleared(state.board, p, after);
-      for (int k = 0; k < 4; k++)
-        pieceRows[k] = SHIFTBY(piece->rowsByRotation[p.rotationIndex][k], p.x);
-      out += (i ? ",[\"" : "[\"") + std::to_string(p.rotationIndex) + "|" + std::to_string(p.x)
-             + "|" + std::to_string(p.y) + "\"," + std::to_string(cleared) + "," + rows(after, 20)
-             + "," + rows(pieceRows, 4) + "]";
-    }
-    std::cout << out << "]}" << std::endl;
+    const std::string out = afterstatesJson(afterstates(
+        line.c_str(), std::stoi(level), std::stoi(lines), cur[0] - '0', timeline.c_str()));
+    std::cout << "{\"c\":" << out << "}" << std::endl;
   }
   return 0;
 }

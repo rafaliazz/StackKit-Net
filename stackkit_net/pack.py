@@ -39,7 +39,7 @@ DT_NAMES = (
 )
 COLS = 9 - np.arange(10)  # bit of each column in a 10-bit row
 BENCHMARKS = ("benchmark_positions.jsonl", "hard_benchmark_positions.jsonl")
-POS_FIELDS = ("seed", "move", "level", "lines", "cur", "next", "tlen", "height", "ncand")
+POS_FIELDS = ("seed", "move", "level", "lines", "cur", "next", "tlen", "height", "ncand", "round")
 
 
 def cells(rows: np.ndarray) -> np.ndarray:
@@ -163,9 +163,10 @@ def pack_records(records, af: Afterstates, banned=frozenset()) -> tuple[dict, di
         pos["tlen"].append(len(r["timeline"]))
         pos["height"].append(max_height(cells(board_rows(r["board"]))[None])[0])
         pos["ncand"].append(len(rated))
+        pos["round"].append(r.get("dagger_round", 0))  # 0 = teacher games
     dtypes = dict(
         seed=np.int64, move=np.int32, level=np.uint8, lines=np.int16, cur=np.int8, next=np.int8,
-        tlen=np.int8, height=np.uint8, ncand=np.uint8,
+        tlen=np.int8, height=np.uint8, ncand=np.uint8, round=np.uint8,
     )  # fmt: skip
     arrays = {k: np.array(v, dtype=dtypes[k]) for k, v in pos.items()}
     for k, v in cand.items():
@@ -201,12 +202,23 @@ def pack(src: Path, dst: Path) -> dict:
     return total
 
 
-def load(dst: Path) -> dict:
-    """All chunks concatenated, plus `off` (first candidate of each position)."""
-    chunks = [np.load(p) for p in sorted(dst.glob("chunk-*.npz"))]
-    if not chunks:
-        raise FileNotFoundError(f"no packed chunks in {dst}")
-    data = {k: np.concatenate([c[k] for c in chunks]) for k in chunks[0].files}
+def load(*dsts: Path) -> dict:
+    """All chunks of one or more packed dirs (e.g. teacher data plus DAgger rounds)
+    concatenated, plus `off` (first candidate of each position). Chunks packed before rounds
+    existed get round 0. Refuses dirs that share a game seed, so the by-seed split stays by game."""
+    chunks, seen = [], set()
+    for dst in dsts:
+        own = [dict(np.load(p)) for p in sorted(Path(dst).glob("chunk-*.npz"))]
+        if not own:
+            raise FileNotFoundError(f"no packed chunks in {dst}")
+        seeds = set(np.concatenate([c["seed"] for c in own]).tolist())
+        if shared := seeds & seen:
+            raise ValueError(f"{dst} shares {len(shared)} game seeds with earlier dirs")
+        seen |= seeds
+        for c in own:
+            c.setdefault("round", np.zeros(len(c["ncand"]), dtype=np.uint8))
+        chunks += own
+    data = {k: np.concatenate([c[k] for c in chunks]) for k in chunks[0]}
     data["off"] = np.concatenate([[0], np.cumsum(data["ncand"], dtype=np.int64)[:-1]])
     return data
 
