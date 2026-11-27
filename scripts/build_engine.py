@@ -1,10 +1,11 @@
 """Clone StackRabbit at the pinned commit and build it with g++ (MinGW on Windows).
 
 Engine dir: $STACKKIT_ENGINE_DIR, else <repo>/.engine. Builds into <engine>/build/:
-live_game_server, speed_benchmark, generate_oracle, label_batch (from engine_patches/),
-then writes build/stackkit_stamp.txt with the commit.
+live_game_server, speed_benchmark, generate_oracle, label_batch and teacher_game (from
+engine_patches/), then writes build/stackkit_stamp.txt with the commit.
 
 Usage: uv run python scripts/build_engine.py [target ...]   (default: all targets)
+Naming targets rebuilds only those (e.g. while other binaries are running and locked).
 """
 
 import os
@@ -54,7 +55,9 @@ def main():
     env = dict(os.environ, PATH=str(Path(gpp).parent) + os.pathsep + os.environ["PATH"])
     build = root / "build"
     build.mkdir(exist_ok=True)
-    stamp_path(root).unlink(missing_ok=True)  # no stamp while binaries are half-built
+    only = sys.argv[1:]
+    if not only:
+        stamp_path(root).unlink(missing_ok=True)  # no stamp while binaries are half-built
 
     flags = ["-O2", "-std=c++17", "-pthread"]
     win_sockets = []
@@ -72,11 +75,15 @@ def main():
             f'-DENGINE_COMMIT="{ENGINE_COMMIT}"',
             REPO / "engine_patches/label_batch.cpp",
         ],
+        "teacher_game": [
+            f"-I{root / 'src'}",
+            f'-DENGINE_COMMIT="{ENGINE_COMMIT}"',
+            REPO / "engine_patches/teacher_game.cpp",
+        ],
     }
-    if only := sys.argv[1:]:
-        if unknown := set(only) - set(targets):
-            sys.exit(f"unknown targets {sorted(unknown)}; choose from {sorted(targets)}")
-        targets = {name: targets[name] for name in only}
+    if unknown := set(only) - set(targets):
+        sys.exit(f"unknown targets {sorted(unknown)}; choose from {sorted(targets)}")
+    targets = {k: v for k, v in targets.items() if not only or k in only}
     with ThreadPoolExecutor() as pool:
         jobs = [
             pool.submit(run, gpp, *flags, "-o", build / (name + EXE), *args, env=env)
