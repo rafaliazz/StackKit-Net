@@ -24,6 +24,27 @@ into `<engine>/build/`, and writes `build/stackkit_stamp.txt`. `stackkit_net.eng
 run if the stamp does not match the pinned commit. Tests marked `engine` are skipped when no build
 exists; CI never builds the engine.
 
+### Oracle in Docker
+
+The MinGW build of `generate_oracle` segfaults at random, so oracle ratings come from a Linux
+build in Docker. The image clones StackRabbit at the pinned commit and builds `generate_oracle`
+with `scripts/build_engine.py` inside the container. Nothing is written to the shared clone.
+
+```sh
+docker build -f docker/oracle.Dockerfile -t stackkit-oracle .
+uv run python -m stackkit_net.oracle positions.jsonl oracle.jsonl --workers 12
+```
+
+The input uses StackRabbit's benchmark format: a header line, then one line per position with an
+explicit `index`. The output follows StackRabbit's `src/benchmark/oracle_format.md`, and its header
+records the full pinned commit. Each position runs in its own container, so one job uses one
+core. `--workers` defaults to all cores. Position lines are appended in completion order. If you
+re-run with the same output, positions already done are skipped, so an interrupted run resumes.
+The run refuses output from another engine commit. A failed or timed-out job (`--timeout`,
+default 3600 s) is retried once. If it fails again it is logged to `oracle.jsonl.failed.jsonl`,
+the run exits 1, and the next run tries it again. Tests marked `docker` are skipped unless the
+`stackkit-oracle` image exists. The comparison test also needs `STACKKIT_ENGINE_DIR`.
+
 See [LICENSING.md](LICENSING.md) for StackRabbit's licence status.
 
 ## Training data (teacher games + labels)

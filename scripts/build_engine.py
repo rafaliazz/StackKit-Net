@@ -4,7 +4,7 @@ Engine dir: $STACKKIT_ENGINE_DIR, else <repo>/.engine. Builds into <engine>/buil
 live_game_server, speed_benchmark, generate_oracle, label_batch and teacher_game (from
 engine_patches/), then writes build/stackkit_stamp.txt with the commit.
 
-Usage: uv run python scripts/build_engine.py [target ...]
+Usage: uv run python scripts/build_engine.py [target ...]   (default: all targets)
 Naming targets rebuilds only those (e.g. while other binaries are running and locked).
 """
 
@@ -82,7 +82,7 @@ def main():
         ],
     }
     if unknown := set(only) - set(targets):
-        sys.exit(f"unknown targets: {sorted(unknown)}")
+        sys.exit(f"unknown targets {sorted(unknown)}; choose from {sorted(targets)}")
     targets = {k: v for k, v in targets.items() if not only or k in only}
     with ThreadPoolExecutor() as pool:
         jobs = [
