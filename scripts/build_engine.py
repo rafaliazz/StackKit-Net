@@ -4,7 +4,7 @@ Engine dir: $STACKKIT_ENGINE_DIR, else <repo>/.engine. Builds into <engine>/buil
 live_game_server, speed_benchmark, generate_oracle, label_batch (from engine_patches/),
 then writes build/stackkit_stamp.txt with the commit.
 
-Usage: uv run python scripts/build_engine.py
+Usage: uv run python scripts/build_engine.py [target ...]   (default: all targets)
 """
 
 import os
@@ -73,6 +73,10 @@ def main():
             REPO / "engine_patches/label_batch.cpp",
         ],
     }
+    if only := sys.argv[1:]:
+        if unknown := set(only) - set(targets):
+            sys.exit(f"unknown targets {sorted(unknown)}; choose from {sorted(targets)}")
+        targets = {name: targets[name] for name in only}
     with ThreadPoolExecutor() as pool:
         jobs = [
             pool.submit(run, gpp, *flags, "-o", build / (name + EXE), *args, env=env)
