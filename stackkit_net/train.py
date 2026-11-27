@@ -12,7 +12,7 @@ teacher, mean teacher regret, value rank correlation, seconds per 1M positions, 
 and saves RUN/model.pt (last) and RUN/best.pt (lowest val KL). Stops early after --patience
 epochs without a new best val KL.
 
-Usage: python -m stackkit_net.train PACKED RUN [--channels 32] [--epochs 10] ...
+Usage: python -m stackkit_net.train PACKED [PACKED ...] RUN [--channels 32] [--epochs 10] ...
 """
 
 from __future__ import annotations
@@ -179,9 +179,18 @@ def build(a, dt_mean, dt_std):
     )  # fmt: skip
 
 
+def cap_gpu_memory(gb: float) -> None:
+    """Cap PyTorch's CUDA cache. Every batch has a different candidate count, so the caching
+    allocator fragments and keeps reserving. On Windows the driver backs whatever exceeds VRAM
+    with host RAM (sysmem fallback), which grew training to ~13 GB of host commit on a 4 GB card.
+    Under the cap the allocator frees cached blocks and retries instead."""
+    total = torch.cuda.get_device_properties(0).total_memory
+    torch.cuda.set_per_process_memory_fraction(min(1.0, gb * 2**30 / total))
+
+
 def parse(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("packed", type=Path)
+    ap.add_argument("packed", type=Path, nargs="+", help="packed dirs, e.g. teacher + DAgger")
     ap.add_argument("run", type=Path)
     ap.add_argument("--arch", choices=M.ARCHS, default="net")
     ap.add_argument("--channels", type=int, default=32)
@@ -212,14 +221,19 @@ def parse(argv=None):
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--fp32", action="store_true", help="no bf16 autocast")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument(
+        "--gpu-mem-gb", type=float, default=3.5, help="cap on the CUDA cache; see cap_gpu_memory"
+    )
     return ap.parse_args(argv)
 
 
 def main(argv=None) -> None:
     a = parse(argv)
     torch.manual_seed(a.seed)
+    if a.device == "cuda":
+        cap_gpu_memory(a.gpu_mem_gb)
     a.run.mkdir(parents=True, exist_ok=True)
-    d = load(a.packed)
+    d = load(*a.packed)
     val = is_val(d["seed"], a.val_frac)
     tr_idx, va_idx = np.flatnonzero(~val), np.flatnonzero(val)
     cand_tr = np.repeat(~val, d["ncand"])
@@ -232,6 +246,9 @@ def main(argv=None) -> None:
         "positions": {"train": len(tr_idx), "val": len(va_idx)},
         "games": {"train": len(np.unique(d["seed"][~val])), "val": len(np.unique(d["seed"][val]))},
         "candidates": int(d["ncand"].sum()),
+        "positions_by_round": {
+            str(r): int(n) for r, n in zip(*np.unique(d["round"], return_counts=True), strict=True)
+        },
         "rating_gap_quantiles": {
             str(q): round(float(np.quantile(finite, q)), 2) for q in (0.1, 0.25, 0.5, 0.75, 0.9)
         },

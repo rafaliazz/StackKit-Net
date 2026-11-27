@@ -189,6 +189,23 @@ def test_training_on_gpu():
     assert last < first
 
 
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA")
+def test_gpu_cache_cap_refuses_instead_of_spilling():
+    """Past the cap PyTorch raises OOM instead of growing into host-backed memory. Subprocess:
+    the cap is process-wide."""
+    import subprocess
+    import sys
+
+    code = (
+        "import torch; from stackkit_net.train import cap_gpu_memory; cap_gpu_memory(0.5)\n"
+        "try: torch.empty(2**30, dtype=torch.uint8, device='cuda'); print('allocated')\n"
+        "except torch.OutOfMemoryError: print('refused')"
+    )
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "refused"
+
+
 @pytest.mark.engine
 def test_afterstates_match_engine_labels_and_boards():
     from stackkit_net.engine import Afterstates
