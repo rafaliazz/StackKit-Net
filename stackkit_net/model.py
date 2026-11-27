@@ -81,12 +81,16 @@ class Net(nn.Module):
         aux: bool = False,
         dt_mean=None,
         dt_std=None,
+        depth0: str = "",
     ):
         super().__init__()
         self.config = dict(
             channels=channels, blocks=blocks, hidden=hidden, bins=bins, vmin=vmin, vmax=vmax,
-            value=value, use_dt=use_dt, aux=aux,
+            value=value, use_dt=use_dt, aux=aux, depth0=depth0,
         )  # fmt: skip
+        if depth0 not in ("", "input", "residual"):
+            raise ValueError(f"depth0 must be '', 'input' or 'residual': {depth0!r}")
+        self.depth0 = depth0
         self.use_dt, self.value_kind, self.vmin, self.vmax = use_dt, value, vmin, vmax
         rows = torch.linspace(0, 1, 20)[:, None].expand(20, 10)  # absolute height plane
         self.register_buffer("planes", torch.stack([torch.ones(20, 10), rows])[None])
@@ -99,21 +103,29 @@ class Net(nn.Module):
         )
         self.trunk = nn.Sequential(*[Block(channels) for _ in range(blocks)])
         self.mlp = nn.Sequential(
-            nn.Linear(2 * channels + N_FEAT + N_DT * use_dt, hidden), nn.ReLU()
+            nn.Linear(2 * channels + N_FEAT + N_DT * use_dt + bool(depth0), hidden), nn.ReLU()
         )
         self.policy = nn.Linear(hidden, 1)
         self.value = nn.Linear(hidden, bins if value == "hlgauss" else 1)
         self.aux = nn.Linear(hidden, len(AUX)) if aux else None
+        # residual: logit = d0_scale * depth-0 rating gap + network correction; starts at 1/tau
+        self.d0_scale = nn.Parameter(torch.tensor(1 / 4.9)) if depth0 == "residual" else None
 
-    def forward(self, boards, feats, dt):
-        """-> (policy logits [M], value output [M, bins] or [M, 1], aux [M, 2] or None)."""
+    def forward(self, boards, feats, dt, d0=None):
+        """-> (policy logits [M], value output [M, bins] or [M, 1], aux [M, 2] or None).
+        d0: [M] depth-0 rating minus the position's best depth-0 rating (<= 0)."""
         x = torch.cat([boards, self.planes.expand(len(boards), -1, -1, -1)], 1)
         x = self.trunk(self.stem(x))
         h = [x.mean((2, 3)), x.amax((2, 3)), feats]  # global average and max pooling
         if self.use_dt:
             h.append((dt.float() - self.dt_mean) / self.dt_std)
+        if self.depth0:
+            h.append((d0.float().clamp(min=-100) / 20)[:, None])
         h = self.mlp(torch.cat(h, 1))
-        return self.policy(h)[:, 0], self.value(h), self.aux(h) if self.aux else None
+        logits = self.policy(h)[:, 0]
+        if self.d0_scale is not None:
+            logits = logits + self.d0_scale * d0.float().clamp(min=-1000)
+        return logits, self.value(h), self.aux(h) if self.aux else None
 
     def expected_value(self, out: torch.Tensor) -> torch.Tensor:
         """Value output -> rating-scale value [M]."""
@@ -133,7 +145,7 @@ class LinearDT(nn.Module):
         self.register_buffer("dt_std", torch.as_tensor(dt_std or [1.0] * N_DT).float())
         self.w = nn.Linear(N_DT, 1)
 
-    def forward(self, boards, feats, dt):
+    def forward(self, boards, feats, dt, d0=None):
         return self.w((dt.float() - self.dt_mean) / self.dt_std)[:, 0], None, None
 
 
@@ -156,13 +168,26 @@ class Agent:
     """Scores a position's legal placements. Owns an afterstates engine process; close() it."""
 
     def __init__(self, checkpoint, device: str = "cpu"):
-        from stackkit_net.engine import Afterstates
+        from stackkit_net.engine import Afterstates, LabelBatch
 
         self.model, self.device = load(checkpoint, device), device
         self.engine = Afterstates().__enter__()
+        self.lookup = LabelBatch().__enter__() if self.model.config.get("depth0") else None
 
     def close(self) -> None:
         self.engine.__exit__()
+        if self.lookup:
+            self.lookup.__exit__()
+
+    def depth0(self, position: dict, keys: list[str]) -> np.ndarray:
+        """Depth-0 rating gap to the position's best, per key (engine call; timed in latency)."""
+        from stackkit_net.engine import depth0_ratings
+
+        p = position
+        r = depth0_ratings(self.lookup, p["board"], p["level"], p["lines"], p["cur_piece"],
+                           p["next_piece"], p["timeline"])  # fmt: skip
+        d0 = np.array([r.get(k, -2000.0) for k in keys], dtype=np.float32)
+        return d0 - d0.max()
 
     def placements(self, position: dict) -> list:
         """Engine enumeration only (timed separately in the latency benchmark)."""
@@ -171,9 +196,10 @@ class Agent:
 
     @torch.inference_mode()
     def evaluate(
-        self, position: dict, placements: list
+        self, position: dict, placements: list, d0: np.ndarray | None = None
     ) -> tuple[list[str], np.ndarray, np.ndarray]:
-        """-> (keys, policy logits, values) for the given placements."""
+        """-> (keys, policy logits, values) for the given placements. Models with a depth-0
+        input take `d0` from depth0(), computed here when not given."""
         if not placements:
             return [], np.zeros(0), np.zeros(0)
         c = candidates({"board": position["board"]}, placements)
@@ -192,7 +218,10 @@ class Agent:
             cleared,
         )
         boards = unpack_boards(torch.as_tensor(c["bits"], device=dev))
-        logits, vout, _ = self.model(boards, feats, torch.as_tensor(c["dt"], device=dev))
+        if self.lookup and d0 is None:
+            d0 = self.depth0(position, c["keys"])
+        d0 = torch.as_tensor(d0, device=dev) if d0 is not None else None
+        logits, vout, _ = self.model(boards, feats, torch.as_tensor(c["dt"], device=dev), d0)
         values = self.model.expected_value(vout) if vout is not None else torch.zeros(m)
         return c["keys"], logits.float().cpu().numpy(), values.cpu().numpy()
 

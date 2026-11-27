@@ -8,7 +8,9 @@ StackRabbit's benchmark positions (leakage check, task 2.4; counted as "benchmar
 
 Output dir: chunk-NNNNN.npz files plus manifest.json (records consumed per source shard), so a
 rerun packs only records added since, and shards still being written are safe to read.
-Each run appends its stats to pack-log.jsonl.
+Each run appends its stats to pack-log.jsonl. `depth0` holds StackRabbit's depth-0 rating of each
+candidate (eval only, label_batch with no playouts). --until MANIFEST caps the records taken per
+shard at another packed dir's counts, to rebuild a frozen snapshot.
 
 Usage: python -m stackkit_net.pack SRC DST     (SRC = a generate.py dataset dir)
 """
@@ -23,7 +25,7 @@ from pathlib import Path
 
 import numpy as np
 
-from stackkit_net.engine import Afterstates, decode_board, engine_dir
+from stackkit_net.engine import Afterstates, LabelBatch, decode_board, depth0_ratings, engine_dir
 from stackkit_net.generate import read_jsonl
 
 DT_NAMES = (
@@ -130,11 +132,12 @@ def benchmark_keys(root: Path | None = None) -> set:
     return keys
 
 
-def pack_records(records, af: Afterstates, banned=frozenset()) -> tuple[dict, dict]:
+def pack_records(records, af: Afterstates, banned=frozenset(), lb=None) -> tuple[dict, dict]:
     """Records -> (arrays, stats). Candidates = rated placements, in engine order.
-    Records whose position_key is in `banned` (benchmark positions) are left out."""
+    Records whose position_key is in `banned` (benchmark positions) are left out.
+    With a LabelBatch `lb`, adds `depth0` per candidate."""
     pos = {k: [] for k in POS_FIELDS}
-    cand = {"bits": [], "cleared": [], "dt": [], "rating": []}
+    cand = {"bits": [], "cleared": [], "dt": [], "rating": []} | ({"depth0": []} if lb else {})
     stats = {"records": 0, "skipped": 0, "benchmark": 0, "unrated": 0, "missing": 0}
     for r in records:
         stats["records"] += 1
@@ -157,6 +160,10 @@ def pack_records(records, af: Afterstates, banned=frozenset()) -> tuple[dict, di
         cand["cleared"].append(c["cleared"])
         cand["dt"].append(c["dt"])
         cand["rating"].append(np.array([r["ratings"][k] for k in c["keys"]], dtype=np.float16))
+        if lb:
+            d0 = depth0_ratings(lb, *(r[k] for k in ("board", "level", "lines")),
+                                r["curPiece"], r["nextPiece"], r["timeline"])  # fmt: skip
+            cand["depth0"].append(np.array([d0[k] for k in c["keys"]], dtype=np.float16))
         values = (r["seed"], r["move"], r["level"], r["lines"], r["curPiece"], r["nextPiece"])
         for k, v in zip(POS_FIELDS, values, strict=False):
             pos[k].append(v)
@@ -175,21 +182,22 @@ def pack_records(records, af: Afterstates, banned=frozenset()) -> tuple[dict, di
     return arrays, stats
 
 
-def pack(src: Path, dst: Path) -> dict:
-    """Pack records of src not yet in dst. Returns summed stats."""
+def pack(src: Path, dst: Path, until: dict | None = None) -> dict:
+    """Pack records of src not yet in dst (at most until[shard] per shard). Returns stats."""
     dst.mkdir(parents=True, exist_ok=True)
     mpath = dst / "manifest.json"
     manifest = json.loads(mpath.read_text()) if mpath.exists() else {}
     total = {"records": 0, "skipped": 0, "benchmark": 0, "unrated": 0, "missing": 0}
     total["positions"] = 0
     banned = benchmark_keys()
-    with Afterstates() as af:
+    with Afterstates() as af, LabelBatch() as lb:
         for shard in sorted(src.glob("labels-*.jsonl.gz")):
             done = manifest.get(shard.name, 0)
-            records = list(islice(read_jsonl(shard), done, None))
+            stop = until.get(shard.name, 0) if until is not None else None
+            records = list(islice(read_jsonl(shard), done, stop))
             if not records:
                 continue
-            arrays, stats = pack_records(records, af, banned)
+            arrays, stats = pack_records(records, af, banned, lb)
             if len(arrays["ncand"]):
                 np.savez(dst / f"chunk-{len(list(dst.glob('chunk-*.npz'))):05d}.npz", **arrays)
             manifest[shard.name] = done + len(records)
@@ -218,7 +226,8 @@ def load(*dsts: Path) -> dict:
         for c in own:
             c.setdefault("round", np.zeros(len(c["ncand"]), dtype=np.uint8))
         chunks += own
-    data = {k: np.concatenate([c[k] for c in chunks]) for k in chunks[0]}
+    keys = set.intersection(*(set(c) for c in chunks))  # e.g. depth0 only if every dir has it
+    data = {k: np.concatenate([c[k] for c in chunks]) for k in chunks[0] if k in keys}
     data["off"] = np.concatenate([[0], np.cumsum(data["ncand"], dtype=np.int64)[:-1]])
     return data
 
@@ -233,9 +242,10 @@ def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("src", type=Path)
     ap.add_argument("dst", type=Path)
+    ap.add_argument("--until", type=Path, help="manifest.json capping records per shard")
     a = ap.parse_args(argv)
     t0 = time.monotonic()
-    stats = pack(a.src, a.dst)
+    stats = pack(a.src, a.dst, json.loads(a.until.read_text()) if a.until else None)
     stats |= {"seconds": round(time.monotonic() - t0, 1), "at": time.strftime("%Y-%m-%d %H:%M %z")}
     stats["src"] = str(a.src.resolve())
     with open(a.dst / "pack-log.jsonl", "a") as f:

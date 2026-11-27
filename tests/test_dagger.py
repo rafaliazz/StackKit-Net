@@ -62,6 +62,18 @@ def test_aggregate_rounds_split_by_game(tmp_path):
         pack.load(tmp_path / "t", tmp_path / "t")
 
 
+def test_load_drops_arrays_not_in_every_dir(tmp_path):
+    a, _ = pack.pack_records(*fake_records(seed=0)[::2])
+    recs, _, af = fake_records(seed=1)
+    b, _ = pack.pack_records([r | {"seed": r["seed"] + 2_000_000} for r in recs], af)
+    b["depth0"] = np.zeros(len(b["rating"]), dtype=np.float16)  # only one dir has depth0
+    for name, arrays in (("a", a), ("b", b)):
+        (tmp_path / name).mkdir()
+        np.savez(tmp_path / name / "chunk-00000.npz", **arrays)
+    assert "depth0" not in pack.load(tmp_path / "a", tmp_path / "b")
+    assert "depth0" in pack.load(tmp_path / "b")
+
+
 @pytest.mark.engine
 def test_student_game_step_matches_afterstates():
     exe = engine.binary("student_game")

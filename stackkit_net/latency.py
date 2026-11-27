@@ -2,6 +2,7 @@
 N positions, with the engine's legal-move enumeration timed separately.
 
 Policy time = featurizing the engine's placements + the network forward + choosing the argmax.
+For models with a depth-0 input, the depth-0 lookup (an engine call) is timed separately too.
 
 Usage: python -m stackkit_net.latency CHECKPOINT DATASET [--n 1000] [--threads 1]
 """
@@ -48,15 +49,20 @@ def main(argv=None) -> None:
     pos = positions(a.dataset, a.n)
     for p in pos[:20]:  # warm-up
         agent.evaluate(p, agent.placements(p))
-    enum_ms, policy_ms, ncand = [], [], []
+    enum_ms, policy_ms, ncand, d0_ms = [], [], [], []
     for p in pos:
         t0 = time.perf_counter()
         placements = agent.placements(p)
+        enum_ms.append((time.perf_counter() - t0) * 1e3)
+        d0 = None
+        if agent.lookup and placements:
+            t = time.perf_counter()
+            d0 = agent.depth0(p, [pl[0] for pl in placements])
+            d0_ms.append((time.perf_counter() - t) * 1e3)
         t1 = time.perf_counter()
-        keys, logits, _ = agent.evaluate(p, placements)
+        keys, logits, _ = agent.evaluate(p, placements, d0)
         _ = keys[int(np.argmax(logits))]
         t2 = time.perf_counter()
-        enum_ms.append((t1 - t0) * 1e3)
         policy_ms.append((t2 - t1) * 1e3)
         ncand.append(len(placements))
     agent.close()
@@ -75,6 +81,7 @@ def main(argv=None) -> None:
                 "mean_candidates": round(float(np.mean(ncand)), 1),
                 "policy_ms": stats(policy_ms),
                 "engine_enumeration_ms": stats(enum_ms),
+                **({"engine_depth0_ms": stats(d0_ms)} if d0_ms else {}),
                 "params": sum(p.numel() for p in agent.model.parameters()),
             }
         )
