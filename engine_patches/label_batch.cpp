@@ -20,6 +20,10 @@
 //    "terminal":bool, "ratings":{"rot|x|y":rating,...}, "ms":...}
 // or {"input":..., "engineCommit":..., "error":"..."} when the engine rejects the request.
 // "terminal" is true when the current piece has no legal placement (empty ratings).
+// Optional argument: label_batch [sequenceOffset]. Playouts then use rows sequenceOffset..
+// of the canonical piece-sequence batches instead of rows 0.. (independent playouts for the
+// label-noise report); records then carry "sequenceOffset". Requires offset + playoutCount <=
+// CANONICAL_SEQUENCE_BATCH_SIZE.
 //
 // Build (scripts/build_engine.py does this):
 //   g++ -O2 -std=c++17 -pthread -I<StackRabbit>/src -DENGINE_COMMIT=\"<sha>\"
@@ -54,7 +58,17 @@ static std::string formatFields(const std::string &input) {
   return out;
 }
 
-int main() {
+int main(int argc, char **argv) {
+  const int offset = argc > 1 ? std::stoi(argv[1]) : 0;
+  if (offset < 0 || offset >= CANONICAL_SEQUENCE_BATCH_SIZE) {
+    std::cerr << "sequenceOffset must be in [0, " << CANONICAL_SEQUENCE_BATCH_SIZE << ")\n";
+    return 1;
+  }
+  // getLockValueLookup always plays from row 0 of the batch, so shift the batches instead.
+  for (int i = 0; i < 7; i++)
+    canonicalPieceSequencesForLastPiece[i] += offset * SEQUENCE_LENGTH;
+  const std::string offsetField =
+      offset ? ",\"sequenceOffset\":" + std::to_string(offset) : std::string();
   std::string line;
   while (std::getline(std::cin, line)) {
     if (!line.empty() && line.back() == '\r')
@@ -62,7 +76,7 @@ int main() {
     if (line.empty())
       continue;
     std::string head = "{\"input\":\"" + escapeJsonString(line) + "\",\"engineCommit\":\""
-                       + ENGINE_COMMIT + "\"";
+                       + ENGINE_COMMIT + "\"" + offsetField;
     if (line.size() > 402 && line[401] == '|') {
       std::cout << head << ",\"error\":\"label_batch takes one board per line\"}\n";
       std::cout.flush();

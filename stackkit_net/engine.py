@@ -190,12 +190,16 @@ class Server:
         return self._get("/precompute-sync?p=" + encode_request(**request, delim=","))
 
 
-def label_batch(pipes: list[str], timeout: float | None = None) -> list[dict]:
-    """GET_LOCK_VALUE_LOOKUP for each pipe string ("|"-delimited) via the label_batch driver."""
+def label_batch(
+    pipes: list[str], timeout: float | None = None, sequence_offset: int = 0
+) -> list[dict]:
+    """GET_LOCK_VALUE_LOOKUP for each pipe string ("|"-delimited) via the label_batch driver.
+    sequence_offset > 0 plays out from that row of the canonical piece-sequence batches
+    (independent of the default playouts)."""
     exe = binary("label_batch")
     try:
         out = subprocess.run(
-            [str(exe)],
+            [str(exe), str(sequence_offset)],
             input="\n".join(pipes) + "\n",
             capture_output=True,
             text=True,
@@ -210,3 +214,37 @@ def label_batch(pipes: list[str], timeout: float | None = None) -> list[dict]:
     if len(records) != len(pipes):
         raise EngineError(f"label_batch returned {len(records)} records for {len(pipes)} inputs")
     return records
+
+
+class Afterstates:
+    """Legal placements and resulting boards from the afterstates driver (engine_patches/).
+
+    One long-lived process; call with a position, get [(key "rot|x|y", lines cleared,
+    20 rows after clear, 4 piece rows from y)] with 10-bit rows (bit 9 = column 0, row 0 = top).
+    Use as a context manager. Not thread-safe.
+    """
+
+    def __enter__(self) -> Afterstates:
+        self.proc = subprocess.Popen(
+            [str(binary("afterstates"))],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.proc.stdin.close()
+        self.proc.wait()
+
+    def __call__(
+        self, board: str, level: int, lines: int, cur_piece: int, timeline: str
+    ) -> list[tuple[str, int, list[int], list[int]]]:
+        if len(board) != 200 or set(board) - {"0", "1"}:
+            raise ValueError("board must be 200 characters of 0/1")
+        self.proc.stdin.write(f"{board}|{level}|{lines}|{cur_piece}|{timeline}|\n")
+        out = json.loads(self.proc.stdout.readline() or '{"error":"afterstates exited"}')
+        if "error" in out:
+            raise EngineError(f"afterstates: {out['error']}")
+        return [tuple(c) for c in out["c"]]

@@ -1,0 +1,208 @@
+"""StackKit-Net: an afterstate scorer (task 3.1) and the linear D-T baseline (task 3.6).
+
+Each legal placement's resulting board (20x10) goes through a small residual CNN with global
+pooling; the pooled features, next-piece one-hot, gravity/level/lines/tap-speed/lines-cleared
+features and (optionally) Dellacherie-Thiery features feed a policy logit per candidate, an
+HL-Gauss (or MSE) value head on the teacher's rating scale, and optional auxiliary heads
+(holes, max height). The engine lists the candidates, so only legal placements are scored.
+
+Agent interface (shared with the benchmark): Agent(checkpoint).score(position) ->
+{"rot|x|y": logit} for every legal placement, where position has "board" (200 chars of 0/1,
+row-major, row 0 = top), "level", "lines", "cur_piece", "next_piece", "timeline".
+"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from stackkit_net.pack import DT_NAMES, candidates
+
+N_DT = len(DT_NAMES)
+N_FEAT = 7 + 3 + 3 + 5  # next piece, gravity class, level/lines/tap, lines cleared
+SHIFTS = torch.arange(7, -1, -1, dtype=torch.uint8)
+AUX = (DT_NAMES.index("holes"), DT_NAMES.index("max_height"))
+
+
+def unpack_boards(bits: torch.Tensor) -> torch.Tensor:
+    """[M, 25] uint8 (np.packbits of 200 cells) -> [M, 1, 20, 10] float."""
+    cells = (bits[:, :, None] >> SHIFTS.to(bits.device)) & 1
+    return cells.reshape(len(bits), 200).view(-1, 1, 20, 10).float()
+
+
+def candidate_features(nxt, level, lines, tlen, cleared) -> torch.Tensor:
+    """Per-candidate scalar features [M, N_FEAT] from per-candidate long tensors."""
+    gravity = (level >= 19).long() + (level >= 29).long()  # NES gravity bands at 18 / 19 / 29
+    return torch.cat(
+        [
+            F.one_hot(nxt, 7),
+            F.one_hot(gravity, 3),
+            torch.stack([level / 29, (lines + cleared) / 100, tlen / 6], 1),
+            F.one_hot(cleared, 5),
+        ],
+        1,
+    ).float()
+
+
+def hl_gauss(y: torch.Tensor, lo: float, hi: float, bins: int) -> torch.Tensor:
+    """HL-Gauss targets [M, bins]: Gaussian mass (sigma = 0.75 bin widths) per bin, clipped."""
+    edges = torch.linspace(lo, hi, bins + 1, device=y.device)
+    sigma = 0.75 * (hi - lo) / bins
+    cdf = torch.special.ndtr((edges - y.clamp(lo, hi)[:, None]) / sigma)
+    mass = cdf[:, 1:] - cdf[:, :-1]
+    return mass / mass.sum(1, keepdim=True)
+
+
+class Block(nn.Module):
+    def __init__(self, ch: int):
+        super().__init__()
+        self.c1, self.b1 = nn.Conv2d(ch, ch, 3, padding=1, bias=False), nn.BatchNorm2d(ch)
+        self.c2, self.b2 = nn.Conv2d(ch, ch, 3, padding=1, bias=False), nn.BatchNorm2d(ch)
+
+    def forward(self, x):
+        return F.relu(x + self.b2(self.c2(F.relu(self.b1(self.c1(x))))))
+
+
+class Net(nn.Module):
+    def __init__(
+        self,
+        channels: int = 32,
+        blocks: int = 2,
+        hidden: int = 64,
+        bins: int = 64,
+        vmin: float = -400.0,
+        vmax: float = 120.0,
+        value: str = "hlgauss",
+        use_dt: bool = True,
+        aux: bool = False,
+        dt_mean=None,
+        dt_std=None,
+    ):
+        super().__init__()
+        self.config = dict(
+            channels=channels, blocks=blocks, hidden=hidden, bins=bins, vmin=vmin, vmax=vmax,
+            value=value, use_dt=use_dt, aux=aux,
+        )  # fmt: skip
+        self.use_dt, self.value_kind, self.vmin, self.vmax = use_dt, value, vmin, vmax
+        rows = torch.linspace(0, 1, 20)[:, None].expand(20, 10)  # absolute height plane
+        self.register_buffer("planes", torch.stack([torch.ones(20, 10), rows])[None])
+        self.register_buffer("dt_mean", torch.as_tensor(dt_mean or [0.0] * N_DT).float())
+        self.register_buffer("dt_std", torch.as_tensor(dt_std or [1.0] * N_DT).float())
+        width = (vmax - vmin) / bins
+        self.register_buffer("centers", torch.linspace(vmin + width / 2, vmax - width / 2, bins))
+        self.stem = nn.Sequential(
+            nn.Conv2d(3, channels, 3, padding=1, bias=False), nn.BatchNorm2d(channels), nn.ReLU()
+        )
+        self.trunk = nn.Sequential(*[Block(channels) for _ in range(blocks)])
+        self.mlp = nn.Sequential(
+            nn.Linear(2 * channels + N_FEAT + N_DT * use_dt, hidden), nn.ReLU()
+        )
+        self.policy = nn.Linear(hidden, 1)
+        self.value = nn.Linear(hidden, bins if value == "hlgauss" else 1)
+        self.aux = nn.Linear(hidden, len(AUX)) if aux else None
+
+    def forward(self, boards, feats, dt):
+        """-> (policy logits [M], value output [M, bins] or [M, 1], aux [M, 2] or None)."""
+        x = torch.cat([boards, self.planes.expand(len(boards), -1, -1, -1)], 1)
+        x = self.trunk(self.stem(x))
+        h = [x.mean((2, 3)), x.amax((2, 3)), feats]  # global average and max pooling
+        if self.use_dt:
+            h.append((dt.float() - self.dt_mean) / self.dt_std)
+        h = self.mlp(torch.cat(h, 1))
+        return self.policy(h)[:, 0], self.value(h), self.aux(h) if self.aux else None
+
+    def expected_value(self, out: torch.Tensor) -> torch.Tensor:
+        """Value output -> rating-scale value [M]."""
+        if self.value_kind == "hlgauss":
+            return out.float().softmax(1) @ self.centers
+        half = (self.vmax - self.vmin) / 2
+        return out.float()[:, 0] * half + self.vmin + half
+
+
+class LinearDT(nn.Module):
+    """Linear Dellacherie-Thiery scorer: logit = w . normalized D-T features + b."""
+
+    def __init__(self, dt_mean=None, dt_std=None):
+        super().__init__()
+        self.config = {}
+        self.register_buffer("dt_mean", torch.as_tensor(dt_mean or [0.0] * N_DT).float())
+        self.register_buffer("dt_std", torch.as_tensor(dt_std or [1.0] * N_DT).float())
+        self.w = nn.Linear(N_DT, 1)
+
+    def forward(self, boards, feats, dt):
+        return self.w((dt.float() - self.dt_mean) / self.dt_std)[:, 0], None, None
+
+
+ARCHS = {"net": Net, "linear": LinearDT}
+
+
+def save(model: nn.Module, path, **extra) -> None:
+    arch = next(k for k, v in ARCHS.items() if isinstance(model, v))
+    torch.save({"arch": arch, "config": model.config, "state": model.state_dict()} | extra, path)
+
+
+def load(path, device="cpu") -> nn.Module:
+    ck = torch.load(path, map_location=device, weights_only=True)
+    model = ARCHS[ck["arch"]](**ck["config"])
+    model.load_state_dict(ck["state"])
+    return model.to(device).eval()
+
+
+class Agent:
+    """Scores a position's legal placements. Owns an afterstates engine process; close() it."""
+
+    def __init__(self, checkpoint, device: str = "cpu"):
+        from stackkit_net.engine import Afterstates
+
+        self.model, self.device = load(checkpoint, device), device
+        self.engine = Afterstates().__enter__()
+
+    def close(self) -> None:
+        self.engine.__exit__()
+
+    def placements(self, position: dict) -> list:
+        """Engine enumeration only (timed separately in the latency benchmark)."""
+        p = position
+        return self.engine(p["board"], p["level"], p["lines"], p["cur_piece"], p["timeline"])
+
+    @torch.inference_mode()
+    def evaluate(
+        self, position: dict, placements: list
+    ) -> tuple[list[str], np.ndarray, np.ndarray]:
+        """-> (keys, policy logits, values) for the given placements."""
+        if not placements:
+            return [], np.zeros(0), np.zeros(0)
+        c = candidates({"board": position["board"]}, placements)
+        m = len(placements)
+        dev = self.device
+        cleared = torch.as_tensor(c["cleared"], device=dev).long()
+
+        def full(v):
+            return torch.full((m,), v, device=dev, dtype=torch.long)
+
+        feats = candidate_features(
+            full(position["next_piece"]),
+            full(position["level"]),
+            full(position["lines"]),
+            full(len(position["timeline"])),
+            cleared,
+        )
+        boards = unpack_boards(torch.as_tensor(c["bits"], device=dev))
+        logits, vout, _ = self.model(boards, feats, torch.as_tensor(c["dt"], device=dev))
+        values = self.model.expected_value(vout) if vout is not None else torch.zeros(m)
+        return c["keys"], logits.float().cpu().numpy(), values.cpu().numpy()
+
+    def score(self, position: dict) -> dict[str, float]:
+        keys, logits, _ = self.evaluate(position, self.placements(position))
+        return dict(zip(keys, map(float, logits), strict=True))
+
+    __call__ = score  # the benchmark's agent interface is a plain callable
+
+    def value(self, position: dict) -> float:
+        """Position value: best candidate value (-inf if no legal placement)."""
+        _, _, values = self.evaluate(position, self.placements(position))
+        return float(values.max()) if len(values) else -math.inf

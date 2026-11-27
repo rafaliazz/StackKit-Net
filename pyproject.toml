@@ -4,12 +4,27 @@ version = "0.1.0"
 description = "Distilling StackRabbit (NES Tetris search engine) into a fast neural move policy"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = [
-    "numpy>=2.4.6",
-]
+dependencies = ["numpy>=2.4.6", "torch>=2.8"]
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.6"]
+
+# CUDA wheels on Windows (the training laptop), CPU wheels on Linux (CI).
+[tool.uv.sources]
+torch = [
+  { index = "pytorch-cu130", marker = "sys_platform == 'win32'" },
+  { index = "pytorch-cpu", marker = "sys_platform == 'linux'" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [build-system]
 requires = ["hatchling"]
@@ -25,6 +40,7 @@ select = ["E", "F", "I", "UP", "B"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [
-    "engine: needs the built StackRabbit engine (skipped when it is absent)",
-    "docker: needs the stackkit-oracle Docker image (skipped when it is absent)",
+  "engine: needs the built StackRabbit engine (skipped when it is absent)",
+  "gpu: needs CUDA (skipped when it is absent)",
+  "docker: needs the stackkit-oracle Docker image (skipped when it is absent)",
 ]
