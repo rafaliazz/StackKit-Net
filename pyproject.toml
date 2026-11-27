@@ -42,4 +42,5 @@ testpaths = ["tests"]
 markers = [
   "engine: needs the built StackRabbit engine (skipped when it is absent)",
   "gpu: needs CUDA (skipped when it is absent)",
+  "docker: needs the stackkit-oracle Docker image (skipped when it is absent)",
 ]
