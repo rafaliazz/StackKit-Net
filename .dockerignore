@@ -1,0 +1,4 @@
+*
+!stackkit_net/
+!scripts/build_engine.py
+**/__pycache__
