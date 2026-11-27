@@ -4,7 +4,9 @@ version = "0.1.0"
 description = "Distilling StackRabbit (NES Tetris search engine) into a fast neural move policy"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+    "numpy>=2.4.6",
+]
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.6"]
@@ -22,4 +24,7 @@ select = ["E", "F", "I", "UP", "B"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["engine: needs the built StackRabbit engine (skipped when it is absent)"]
+markers = [
+    "engine: needs the built StackRabbit engine (skipped when it is absent)",
+    "docker: needs the stackkit-oracle Docker image (skipped when it is absent)",
+]
