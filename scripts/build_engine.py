@@ -2,7 +2,7 @@
 
 Engine dir: $STACKKIT_ENGINE_DIR, else <repo>/.engine. Builds into <engine>/build/:
 live_game_server, speed_benchmark, generate_oracle, label_batch, afterstates, teacher_game and
-student_game (from engine_patches/), then writes build/stackkit_stamp.txt with the commit.
+student_game (from engine_drivers/), then writes build/stackkit_stamp.txt with the commit.
 
 Usage: uv run python scripts/build_engine.py [target ...]   (default: all targets)
 Naming targets rebuilds only those (e.g. while other binaries are running and locked).
@@ -73,14 +73,14 @@ def main():
         "label_batch": [
             f"-I{root / 'src'}",
             f'-DENGINE_COMMIT="{ENGINE_COMMIT}"',
-            REPO / "engine_patches/label_batch.cpp",
+            REPO / "engine_drivers/label_batch.cpp",
         ],
-        "afterstates": [f"-I{root / 'src'}", REPO / "engine_patches/afterstates.cpp"],
-        "student_game": [f"-I{root / 'src'}", REPO / "engine_patches/student_game.cpp"],
+        "afterstates": [f"-I{root / 'src'}", REPO / "engine_drivers/afterstates.cpp"],
+        "student_game": [f"-I{root / 'src'}", REPO / "engine_drivers/student_game.cpp"],
         "teacher_game": [
             f"-I{root / 'src'}",
             f'-DENGINE_COMMIT="{ENGINE_COMMIT}"',
-            REPO / "engine_patches/teacher_game.cpp",
+            REPO / "engine_drivers/teacher_game.cpp",
         ],
     }
     if unknown := set(only) - set(targets):

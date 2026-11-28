@@ -5,7 +5,7 @@
 StackKit-Net uses [StackRabbit](https://github.com/GregoryCannon/StackRabbit) by Gregory Cannon
 as an external tool: `scripts/build_engine.py` clones it at a pinned commit outside this
 repository and builds it. This repository does not contain StackRabbit's source.
-`engine_patches/` holds code derived from StackRabbit (currently `label_batch.cpp`, a batch
+`engine_drivers/` holds code derived from StackRabbit (currently `label_batch.cpp`, a batch
 driver compiled against its backend), and each such file carries the notice below.
 
 **Basis: pending.** StackRabbit declares `"license": "ISC"` in its `package.json` but has no

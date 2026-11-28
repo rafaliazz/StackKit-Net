@@ -8,7 +8,7 @@ already in the output. A failed job is retried once, then recorded in OUT.failed
 exits 1; failed positions are retried on the next run.
 
 Build the image first: docker build -f docker/oracle.Dockerfile -t stackkit-oracle .
-Usage: uv run python -m stackkit_net.oracle IN.jsonl OUT.jsonl [--workers N] [--image NAME]
+Usage: uv run python -m stackkit_net.engine.oracle IN.jsonl OUT.jsonl [--workers N] [--image NAME]
 """
 
 from __future__ import annotations

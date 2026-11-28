@@ -8,7 +8,7 @@ from collections import Counter
 import pytest
 
 from stackkit_net import engine
-from stackkit_net.generate import DEFAULT_CONFIG, Plan, read_jsonl, read_records
+from stackkit_net.data.generate import DEFAULT_CONFIG, Plan, read_jsonl, read_records
 
 FAKE_LENGTH = {18: 70, 19: 45, 29: 8}  # positions per game: fast starts die sooner
 
@@ -89,7 +89,7 @@ def test_kill_and_resume_no_duplicates(tmp_path):
         "engine_commit": engine.ENGINE_COMMIT,
     }
     (tmp_path / "config.json").write_text(json.dumps(cfg))
-    cmd = [sys.executable, "-m", "stackkit_net.generate", str(tmp_path), "--workers", "4"]
+    cmd = [sys.executable, "-m", "stackkit_net.data.generate", str(tmp_path), "--workers", "4"]
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL)
     deadline = time.monotonic() + 120
     while sum(1 for _ in read_records(tmp_path)) < 300:

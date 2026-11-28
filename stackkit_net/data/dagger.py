@@ -1,7 +1,7 @@
 """DAgger rounds (task 3.4): the student plays, the teacher labels the positions it reaches.
 
 play:   seeded games where the student (an Agent checkpoint) chooses every move (beta = 0), through
-        engine_patches/student_game (StackRabbit's rules, RNG and level progression). Positions
+        engine_drivers/student_game (StackRabbit's rules, RNG and level progression). Positions
         that pass the query rule are kept, until the round's budget of queries is met, spread
         over the same start-level/timeline mix as the teacher data (generate.Plan).
 label:  GET_LOCK_VALUE_LOOKUP at the dataset's label config for every kept position, through
@@ -14,10 +14,10 @@ Output dir (one round per dir, frozen in config.json):
                                    them) plus dagger_round, query_rule, query reasons
 Rerunning a command resumes it: finished games and labelled positions are skipped.
 
-Usage: python -m stackkit_net.dagger play OUT --checkpoint CKPT [--round 1] [--budget N]
+Usage: python -m stackkit_net.data.dagger play OUT --checkpoint CKPT [--round 1] [--budget N]
                                        [--height-at-least H]
-       python -m stackkit_net.dagger label OUT [--workers 2]
-       python -m stackkit_net.dagger status OUT
+       python -m stackkit_net.data.dagger label OUT [--workers 2]
+       python -m stackkit_net.data.dagger status OUT
 """
 
 from __future__ import annotations
@@ -38,8 +38,8 @@ from pathlib import Path
 import numpy as np
 
 from stackkit_net import engine
-from stackkit_net.generate import DEFAULT_CONFIG, Plan, log, read_jsonl, read_records
-from stackkit_net.pack import board_rows, cells, max_height
+from stackkit_net.data.generate import DEFAULT_CONFIG, Plan, log, read_jsonl, read_records
+from stackkit_net.data.pack import board_rows, cells, max_height
 
 SEED_BASE = 2_000_000  # DAgger seeds: [2M + (round-1) * 100k, +100k); teacher data starts at 1M
 ROUND_SEEDS = 100_000
@@ -142,7 +142,7 @@ def load_games(out: Path) -> tuple[dict, list]:
 
 
 def play(out: Path, cfg: dict, device: str) -> None:
-    from stackkit_net.model import Agent
+    from stackkit_net.nn.model import Agent
 
     ck = Path(cfg["checkpoint"])
     if hashlib.sha256(ck.read_bytes()).hexdigest() != cfg["checkpoint_sha256"]:

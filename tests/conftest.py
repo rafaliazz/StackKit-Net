@@ -3,7 +3,7 @@ import subprocess
 import pytest
 
 from stackkit_net.engine import stamp_path
-from stackkit_net.oracle import IMAGE
+from stackkit_net.engine.oracle import IMAGE
 
 
 def docker_image_exists() -> bool:

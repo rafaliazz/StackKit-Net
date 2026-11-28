@@ -19,7 +19,7 @@ uv run ruff check . && uv run pytest
 The engine lives outside the repo. `STACKKIT_ENGINE_DIR` points at a StackRabbit clone, which
 lets several worktrees share one build. If it is unset, the engine goes in `<repo>/.engine/`
 (gitignored). `build_engine.py` clones the repo if missing, checks out the pinned commit, builds
-`live_game_server`, `speed_benchmark`, `generate_oracle` and `label_batch` (from `engine_patches/`)
+`live_game_server`, `speed_benchmark`, `generate_oracle` and `label_batch` (from `engine_drivers/`)
 into `<engine>/build/`, and writes `build/stackkit_stamp.txt`. `stackkit_net.engine` refuses to
 run if the stamp does not match the pinned commit. Tests marked `engine` are skipped when no build
 exists; CI never builds the engine.
@@ -32,7 +32,7 @@ with `scripts/build_engine.py` inside the container. Nothing is written to the s
 
 ```sh
 docker build -f docker/oracle.Dockerfile -t stackkit-oracle .
-uv run python -m stackkit_net.oracle positions.jsonl oracle.jsonl --workers 12
+uv run python -m stackkit_net.engine.oracle positions.jsonl oracle.jsonl --workers 12
 ```
 
 The input uses StackRabbit's benchmark format: a header line, then one line per position with an
@@ -49,15 +49,15 @@ See [LICENSING.md](LICENSING.md) for StackRabbit's licence status.
 
 ## Training data (teacher games + labels)
 
-`stackkit_net.generate` plays seeded games with StackRabbit as the teacher
-(`engine_patches/teacher_game.cpp`, built by `build_engine.py`; live config 400 × 6, breadth 12)
+`stackkit_net.data.generate` plays seeded games with StackRabbit as the teacher
+(`engine_drivers/teacher_game.cpp`, built by `build_engine.py`; live config 400 × 6, breadth 12)
 and labels every 8th position, plus each topped-out position, with `GET_LOCK_VALUE_LOOKUP` at
 400 × 6 and full breadth 1156, so every legal placement gets a playout rating. Pieces come from
 StackRabbit's NES transition table drawn from `mt19937(seed)`, so a seed replays the same game.
 
 ```sh
-uv run python -m stackkit_net.generate ../data/v1 --workers 11   # start, or resume
-uv run python -m stackkit_net.generate ../data/v1 --status       # positions per level/timeline
+uv run python -m stackkit_net.data.generate ../data/v1 --workers 11   # start, or resume
+uv run python -m stackkit_net.data.generate ../data/v1 --status       # positions per level/timeline
 ```
 
 The first run writes `config.json` (target, level and timeline shares, spacing, game cap, seed
@@ -70,7 +70,7 @@ refuse a different engine commit. To change the config, use a new directory.
   children too).
 - **Files:** each run writes its own `labels-<session>-w<NN>.jsonl.gz` per worker, gzip-flushed
   after every record, so all files are readable while the run is going.
-  `stackkit_net.generate.read_records(dir)` reads them all and skips a record cut off by a kill.
+  `stackkit_net.data.generate.read_records(dir)` reads them all and skips a record cut off by a kill.
 - **Records:** game seed, start level, move index, board, level, lines, current and next piece,
   timeline, the teacher's move, engine commit, request type, search params, `terminal`
   (no legal placement, empty ratings), `hard` (lookup failed; only the teacher move is known)

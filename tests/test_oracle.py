@@ -2,8 +2,7 @@ import json
 
 import pytest
 
-from stackkit_net import oracle
-from stackkit_net.engine import ENGINE_COMMIT, EngineError, engine_dir
+from stackkit_net.engine import ENGINE_COMMIT, EngineError, engine_dir, oracle
 
 HEADER = json.dumps({"type": "oracle", "engineCommit": ENGINE_COMMIT})
 

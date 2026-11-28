@@ -5,8 +5,9 @@ import numpy as np
 import pytest
 from test_model import fake_records
 
-from stackkit_net import dagger, engine, pack
-from stackkit_net.generate import DEFAULT_CONFIG, Plan
+from stackkit_net import engine
+from stackkit_net.data import dagger, pack
+from stackkit_net.data.generate import DEFAULT_CONFIG, Plan
 
 RULE = {"every": 4, "margin_below": 0.25, "height_at_least": 10}
 

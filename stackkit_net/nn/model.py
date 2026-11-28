@@ -20,7 +20,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from stackkit_net.pack import DT_NAMES, candidates
+from stackkit_net.data.pack import DT_NAMES, candidates
 
 N_DT = len(DT_NAMES)
 N_FEAT = 7 + 3 + 3 + 5  # next piece, gravity class, level/lines/tap, lines cleared

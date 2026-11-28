@@ -1,6 +1,6 @@
 # Linux build of StackRabbit's generate_oracle at the pinned commit (the MinGW build segfaults).
 # Build from the repo root:  docker build -f docker/oracle.Dockerfile -t stackkit-oracle .
-# Run positions with:         uv run python -m stackkit_net.oracle IN.jsonl OUT.jsonl
+# Run positions with:         uv run python -m stackkit_net.engine.oracle IN.jsonl OUT.jsonl
 
 FROM debian:stable-slim AS build
 RUN apt-get update \
