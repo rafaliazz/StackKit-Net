@@ -12,6 +12,11 @@ teacher, mean teacher regret, value rank correlation, seconds per 1M positions, 
 and saves RUN/model.pt (last) and RUN/best.pt (lowest val KL). Stops early after --patience
 epochs without a new best val KL.
 
+--soft-target ENS.npz (from distilling an ensemble: per-candidate mean member log-softmax `logp`,
+in load() order, with that data's `ncand` and `rating` for an alignment check) mixes in a second
+policy target: policy loss = a * KL(softmax(logp) || student) + (1 - a) * KL(teacher || student),
+a = --soft-weight. Validation then also logs val_kl_soft and selects best.pt on the mixed loss.
+
 Usage: python -m stackkit_net.train PACKED [PACKED ...] RUN [--channels 32] [--epochs 10] ...
 """
 
@@ -94,6 +99,7 @@ class Data:
             d0 = d["depth0"].astype(np.float32)
             gap = d0 - np.repeat(np.maximum.reduceat(d0, d["off"].astype(np.int64)), d["ncand"])
             self.d0 = t(gap[cmask].astype(np.float16))
+        self.soft = t(d["soft"][cmask]) if "soft" in d else None
         self.cmax = int(d["ncand"].max())
         self.ar = torch.arange(self.cmax, device=device)
 
@@ -107,7 +113,8 @@ class Data:
         rating = torch.full(mask.shape, -torch.inf, device=p.device)
         rating[mask] = self.rating[ci].float()
         d0 = self.d0[ci] if self.d0 is not None else None
-        return M.unpack_boards(self.bits[ci]), feats, self.dt[ci], d0, rating, mask
+        soft = spread(self.soft[ci], mask) if self.soft is not None else None
+        return M.unpack_boards(self.bits[ci]), feats, self.dt[ci], d0, rating, mask, soft
 
 
 def spread(x, mask, fill=-torch.inf):
@@ -116,12 +123,21 @@ def spread(x, mask, fill=-torch.inf):
     return out
 
 
-def losses(net, batch, a):
-    boards, feats, dt, d0, rating, mask = batch
-    logits, vout, aux = net(boards, feats, dt, d0)
+def policy_losses(lp, rating, mask, soft, a) -> dict:
+    """kl (teacher), plus kl_soft and their a.soft_weight mix `policy` with a soft target."""
     target = policy_target(rating, mask, a.tau, a.rating_floor, a.target == "argmax")
-    out = {"kl": listwise_kl(spread(logits, mask), target, mask)}
-    total = out["kl"]
+    out = {"kl": listwise_kl(lp, target, mask)}
+    if soft is not None:
+        out["kl_soft"] = listwise_kl(lp, soft.masked_fill(~mask, -torch.inf).softmax(1), mask)
+        out["policy"] = a.soft_weight * out["kl_soft"] + (1 - a.soft_weight) * out["kl"]
+    return out
+
+
+def losses(net, batch, a):
+    boards, feats, dt, d0, rating, mask, soft = batch
+    logits, vout, aux = net(boards, feats, dt, d0)
+    out = policy_losses(spread(logits, mask), rating, mask, soft, a)
+    total = out.get("policy", out["kl"])
     if vout is not None:
         r = rating[mask]
         if net.value_kind == "hlgauss":
@@ -148,16 +164,17 @@ def spearman(x: torch.Tensor, y: torch.Tensor) -> float:
 @torch.no_grad()
 def evaluate(net, data: Data, a) -> dict:
     net.eval()
-    kl = agree = regret = 0.0
+    sums: dict[str, float] = {}
+    agree = regret = 0.0
     values, ratings = [], []
     for s in range(0, data.n, a.batch):
         p = torch.arange(s, min(s + a.batch, data.n), device=data.ar.device)
-        boards, feats, dt, d0, rating, mask = data.batch(p)
+        boards, feats, dt, d0, rating, mask, soft = data.batch(p)
         with autocast(a):
             logits, vout, _ = net(boards, feats, dt, d0)
         lp = spread(logits, mask)
-        target = policy_target(rating, mask, a.tau, a.rating_floor, a.target == "argmax")
-        kl += float(listwise_kl(lp, target, mask)) * len(p)
+        for k, v in policy_losses(lp, rating, mask, soft, a).items():
+            sums[k] = sums.get(k, 0.0) + float(v) * len(p)
         choice = lp.argmax(1)
         best = rating.max(1).values
         agree += float((rating.gather(1, choice[:, None])[:, 0] == best).sum())
@@ -166,7 +183,8 @@ def evaluate(net, data: Data, a) -> dict:
             values.append(net.expected_value(vout))
             ratings.append(rating[mask])
     net.train()
-    out = {"val_kl": kl / data.n, "val_top1": agree / data.n, "val_regret": regret / data.n}
+    out = {f"val_{k}": v / data.n for k, v in sums.items()}
+    out |= {"val_top1": agree / data.n, "val_regret": regret / data.n}
     if values:
         out["val_value_spearman"] = spearman(torch.cat(values), torch.cat(ratings))
     return out
@@ -216,6 +234,8 @@ def parse(argv=None):
     ap.add_argument("--target", choices=("soft", "argmax"), default="soft")
     ap.add_argument("--tau", type=float, default=4.9, help="rating units; notes/label-noise.md")
     ap.add_argument("--rating-floor", type=float, default=-1000.0)
+    ap.add_argument("--soft-target", type=Path, help="ensemble targets .npz; see module doc")
+    ap.add_argument("--soft-weight", type=float, default=1.0, help="weight of --soft-target")
     ap.add_argument("--close-gap", type=float, default=5.0)
     ap.add_argument("--close-boost", type=float, default=2.0)
     ap.add_argument("--no-balance", action="store_true", help="uniform sampling")
@@ -246,6 +266,11 @@ def main(argv=None) -> None:
     d = load(*a.packed)
     if a.depth0 and "depth0" not in d:
         raise SystemExit(f"{a.packed} has no depth0 array; repack it (stackkit_net.pack)")
+    if a.soft_target:
+        z = np.load(a.soft_target)
+        if not (np.array_equal(z["ncand"], d["ncand"]) and np.array_equal(z["rating"], d["rating"])):
+            raise SystemExit(f"{a.soft_target} is not aligned with {a.packed}")
+        d["soft"] = z["logp"]
     val = is_val(d["seed"], a.val_frac)
     tr_idx, va_idx = np.flatnonzero(~val), np.flatnonzero(val)
     cand_tr = np.repeat(~val, d["ncand"])
@@ -319,8 +344,8 @@ def main(argv=None) -> None:
         log.write(json.dumps(row) + "\n")
         log.flush()
         M.save(net, a.run / "model.pt", epoch=epoch, metrics=row)
-        if row["val_kl"] < best:
-            best, best_epoch = row["val_kl"], epoch
+        if row.get("val_policy", row["val_kl"]) < best:
+            best, best_epoch = row.get("val_policy", row["val_kl"]), epoch
             M.save(net, a.run / "best.pt", epoch=epoch, metrics=row)
         elif a.patience and epoch - best_epoch >= a.patience:
             break
