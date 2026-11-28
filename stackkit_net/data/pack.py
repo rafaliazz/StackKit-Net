@@ -25,8 +25,8 @@ from pathlib import Path
 
 import numpy as np
 
-from stackkit_net.engine import Afterstates, LabelBatch, decode_board, depth0_ratings, engine_dir
 from stackkit_net.data.generate import read_jsonl
+from stackkit_net.engine import Afterstates, LabelBatch, decode_board, depth0_ratings, engine_dir
 
 DT_NAMES = (
     "landing_height",

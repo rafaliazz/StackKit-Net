@@ -20,8 +20,8 @@ from pathlib import Path
 
 import numpy as np
 
-from stackkit_net.engine import encode_request, label_batch
 from stackkit_net.data.generate import read_records
+from stackkit_net.engine import encode_request, label_batch
 
 ALIVE = -1000.0  # both labels above this: not a (near-)death placement
 
