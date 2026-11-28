@@ -268,7 +268,9 @@ def main(argv=None) -> None:
         raise SystemExit(f"{a.packed} has no depth0 array; repack it (stackkit_net.pack)")
     if a.soft_target:
         z = np.load(a.soft_target)
-        if not (np.array_equal(z["ncand"], d["ncand"]) and np.array_equal(z["rating"], d["rating"])):
+        if not (
+            np.array_equal(z["ncand"], d["ncand"]) and np.array_equal(z["rating"], d["rating"])
+        ):
             raise SystemExit(f"{a.soft_target} is not aligned with {a.packed}")
         d["soft"] = z["logp"]
     val = is_val(d["seed"], a.val_frac)
