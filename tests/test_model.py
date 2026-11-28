@@ -189,6 +189,30 @@ def test_training_reduces_loss_on_toy_data(depth0):
     assert last < first
 
 
+def test_soft_target_mixes_policy_loss():
+    records, _, af = fake_records(40)
+    d, _ = pack.pack_records(records, af)
+    d["off"] = np.concatenate([[0], np.cumsum(d["ncand"])[:-1]])
+    net = M.Net(channels=8, blocks=1, bins=16)
+    p = torch.arange(len(d["ncand"]))
+    with torch.no_grad():
+        plain = train.Data(d, p.numpy(), "cpu").batch(p)
+        logits, _, _ = net(*plain[:4])
+    d["soft"] = (logits.numpy() + 3.0).astype(np.float32)  # student's own policy, shifted
+    batch = train.Data(d, p.numpy(), "cpu").batch(p)
+    a = train.parse(["x", "y", "--device", "cpu", "--fp32"])
+    _, base = train.losses(net, plain, a)
+    a.soft_weight = 0.0  # reproduces the teacher-only loss
+    _, parts = train.losses(net, batch, a)
+    assert torch.allclose(parts["policy"], base["kl"]) and torch.allclose(parts["kl"], base["kl"])
+    a.soft_weight = 1.0  # pure ensemble target: zero when the student already matches it
+    _, parts = train.losses(net, batch, a)
+    assert float(parts["policy"]) < 1e-5 < float(base["kl"])
+    a.soft_weight = 0.5
+    _, parts = train.losses(net, batch, a)
+    assert torch.allclose(parts["policy"], 0.5 * parts["kl_soft"] + 0.5 * base["kl"])
+
+
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA")
 def test_training_on_gpu():
