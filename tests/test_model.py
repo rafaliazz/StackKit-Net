@@ -2,9 +2,10 @@ import numpy as np
 import pytest
 import torch
 
-from stackkit_net import model as M
-from stackkit_net import pack, train
+from stackkit_net.data import pack
 from stackkit_net.engine import encode_request, label_batch
+from stackkit_net.nn import model as M
+from stackkit_net.nn import train
 
 EMPTY = "0" * 200
 
@@ -229,7 +230,7 @@ def test_gpu_cache_cap_refuses_instead_of_spilling():
     import sys
 
     code = (
-        "import torch; from stackkit_net.train import cap_gpu_memory; cap_gpu_memory(0.5)\n"
+        "import torch; from stackkit_net.nn.train import cap_gpu_memory; cap_gpu_memory(0.5)\n"
         "try: torch.empty(2**30, dtype=torch.uint8, device='cuda'); print('allocated')\n"
         "except torch.OutOfMemoryError: print('refused')"
     )

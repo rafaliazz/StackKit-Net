@@ -12,7 +12,7 @@ Each run appends its stats to pack-log.jsonl. `depth0` holds StackRabbit's depth
 candidate (eval only, label_batch with no playouts). --until MANIFEST caps the records taken per
 shard at another packed dir's counts, to rebuild a frozen snapshot.
 
-Usage: python -m stackkit_net.pack SRC DST     (SRC = a generate.py dataset dir)
+Usage: python -m stackkit_net.data.pack SRC DST     (SRC = a generate.py dataset dir)
 """
 
 from __future__ import annotations
@@ -25,8 +25,8 @@ from pathlib import Path
 
 import numpy as np
 
+from stackkit_net.data.generate import read_jsonl
 from stackkit_net.engine import Afterstates, LabelBatch, decode_board, depth0_ratings, engine_dir
-from stackkit_net.generate import read_jsonl
 
 DT_NAMES = (
     "landing_height",

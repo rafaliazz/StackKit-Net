@@ -1,6 +1,6 @@
 """Seeded teacher-game sampler and resumable bulk labeller (tasks 2.2, 2.3).
 
-Each game runs engine_patches/teacher_game: StackRabbit plays a seeded game at the teacher
+Each game runs engine_drivers/teacher_game: StackRabbit plays a seeded game at the teacher
 config and labels every `spacing`-th position (plus the topped-out one) with
 GET_LOCK_VALUE_LOOKUP at the label config. Games are spread over (start level, timeline) cells so
 that every prefix of the run keeps the configured position shares.
@@ -12,8 +12,8 @@ Output dir (one config per dir, frozen in config.json):
 Rerunning the same command resumes: finished games are skipped, unfinished ones replay
 (deterministic) and label only after their last written move, so no position appears twice.
 
-Usage: python -m stackkit_net.generate OUT [--workers N] [--target N]   (run or resume)
-       python -m stackkit_net.generate OUT --status
+Usage: python -m stackkit_net.data.generate OUT [--workers N] [--target N]   (run or resume)
+       python -m stackkit_net.data.generate OUT --status
 """
 
 from __future__ import annotations

@@ -17,7 +17,7 @@ in load() order, with that data's `ncand` and `rating` for an alignment check) m
 policy target: policy loss = a * KL(softmax(logp) || student) + (1 - a) * KL(teacher || student),
 a = --soft-weight. Validation then also logs val_kl_soft and selects best.pt on the mixed loss.
 
-Usage: python -m stackkit_net.train PACKED [PACKED ...] RUN [--channels 32] [--epochs 10] ...
+Usage: python -m stackkit_net.nn.train PACKED [PACKED ...] RUN [--channels 32] [--epochs 10] ...
 """
 
 from __future__ import annotations
@@ -30,8 +30,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from stackkit_net import model as M
-from stackkit_net.pack import is_val, load
+from stackkit_net.data.pack import is_val, load
+from stackkit_net.nn import model as M
 
 HEIGHT_BANDS = (0, 4, 8, 12, 21)  # stack height bands [lo, hi) of the input board
 HEIGHT_SHARES = (0.2, 0.4, 0.25, 0.15)
@@ -265,7 +265,7 @@ def main(argv=None) -> None:
     a.run.mkdir(parents=True, exist_ok=True)
     d = load(*a.packed)
     if a.depth0 and "depth0" not in d:
-        raise SystemExit(f"{a.packed} has no depth0 array; repack it (stackkit_net.pack)")
+        raise SystemExit(f"{a.packed} has no depth0 array; repack it (stackkit_net.data.pack)")
     if a.soft_target:
         z = np.load(a.soft_target)
         if not (

@@ -3,7 +3,7 @@ __pycache__/
 .venv/
 dist/
 .engine/
-data/
+/data/
 runs/
 *.pt
 *.onnx

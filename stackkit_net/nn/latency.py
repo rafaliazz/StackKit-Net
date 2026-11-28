@@ -4,7 +4,7 @@ N positions, with the engine's legal-move enumeration timed separately.
 Policy time = featurizing the engine's placements + the network forward + choosing the argmax.
 For models with a depth-0 input, the depth-0 lookup (an engine call) is timed separately too.
 
-Usage: python -m stackkit_net.latency CHECKPOINT DATASET [--n 1000] [--threads 1]
+Usage: python -m stackkit_net.nn.latency CHECKPOINT DATASET [--n 1000] [--threads 1]
 """
 
 from __future__ import annotations
@@ -18,8 +18,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from stackkit_net.generate import read_records
-from stackkit_net.model import Agent
+from stackkit_net.data.generate import read_records
+from stackkit_net.nn.model import Agent
 
 
 def positions(dataset: Path, n: int):
