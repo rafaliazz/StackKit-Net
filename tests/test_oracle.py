@@ -35,6 +35,20 @@ def test_read_positions(tmp_path):
         oracle.read_positions(src)
 
 
+def test_per_position_timeline_extras_and_reseed_command():
+    pos = '{"index":4,"board":"20,,0","timeline":"X...","source":"student","seed":6000001}'
+    assert oracle.job_header('{"timeline":"X....."}', pos) == '{"timeline":"X..."}'  # compact
+    assert oracle.job_header("H", '{"index":1}') == "H"  # no own timeline: the file header
+    line = '{"index":4,"board":"20,,0","bestRating":31.40}'
+    out = oracle.with_extras(line, pos)
+    assert out.startswith(line[:-1]) and "31.40" in out  # engine text kept
+    want = {"index": 4, "board": "20,,0", "bestRating": 31.4}
+    assert json.loads(out) == want | {"timeline": "X...", "source": "student", "seed": 6000001}
+    assert oracle.with_extras(line, '{"index":4}') == line
+    assert 'generate_oracle "$1"' in oracle.job_script(None)
+    assert 'oracle_reseed 7 "$1"' in oracle.job_script(7)
+
+
 @pytest.mark.docker
 def test_docker_matches_published_oracle(tmp_path):
     # Position 200 of the standard set: 36 pairs, about 1 s.

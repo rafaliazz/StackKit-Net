@@ -115,3 +115,26 @@ def test_kill_and_resume_no_duplicates(tmp_path):
     for lvl, want in cfg["levels"].items():
         assert abs(level_share[int(lvl)] / len(records) - want) < 0.05
     assert all(r["terminal"] == (r["ratings"] == {}) for r in records if not r["hard"])
+
+
+def test_single_writer_guard(tmp_path):
+    from stackkit_net.data.generate import hold
+
+    take = [sys.executable, "-c", "import sys; from pathlib import Path; "
+            "from stackkit_net.data.generate import hold; hold(Path(sys.argv[1])); "
+            "print('held', flush=True); sys.stdin.read()", str(tmp_path)]  # fmt: skip
+    live = subprocess.Popen(take, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        assert live.stdout.readline().strip() == "held"
+        second = subprocess.run(take, input="", capture_output=True, text=True)
+        assert second.returncode != 0 and "held by live process" in second.stderr
+    finally:
+        live.stdin.close()
+        live.wait()
+    assert not (tmp_path / ".writer.lock").exists()  # released at exit
+
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait()
+    (tmp_path / ".writer.lock").write_text(str(dead.pid))  # stale lock: taken over
+    assert hold(tmp_path).read_text() == str(__import__("os").getpid())
+    hold(tmp_path)  # re-entrant for the holder

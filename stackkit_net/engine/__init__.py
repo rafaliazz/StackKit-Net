@@ -24,6 +24,7 @@ from stackkit_net.engine.protocol import (
     INITIAL_Y,
     PIECES,
     decode_board,
+    encode_board,
     encode_request,
 )
 from stackkit_net.engine.server import Server
@@ -44,6 +45,7 @@ __all__ = [
     "binary",
     "decode_board",
     "depth0_ratings",
+    "encode_board",
     "encode_request",
     "engine_dir",
     "label_batch",

@@ -2,6 +2,10 @@
 
     uv run python -m stackkit_net.bench --agent depth0 --set standard
     uv run python -m stackkit_net.bench --agent mypkg.policy:agent --set both
+    uv run python -m stackkit_net.bench --agent depth0 --set all --published DIR --extended DIR
+
+--published DIR reads the standard/hard oracle files from DIR (re-rated at the pin) instead of
+StackRabbit's; --extended DIR adds the extended set (complete batches, in pre-registered order).
 
 The first --agent is the subject; the depth-0 and live StackRabbit baselines are added (unless
 --no-baselines) and every other agent is compared with it on the same positions. Sets are
@@ -26,11 +30,18 @@ RERATE_NOTE = (
 )
 
 
-def bench_set(name: str, specs: list[str], built: dict) -> dict:
-    header, records = oracle.load_set(name)
+def load(name: str, args) -> tuple[str, dict, list[dict]]:
+    if name == "extended":
+        return str(args.extended), *oracle.load_extended(args.extended)
+    where = args.published / Path(oracle.SETS[name]).name if args.published else oracle.SETS[name]
+    return str(where), *oracle.load_set(name, args.published)
+
+
+def bench_set(name: str, specs: list[str], built: dict, args) -> dict:
+    where, header, records = load(name, args)
     labels = oracle.strata(records)
     report = {
-        "oracle_file": oracle.SETS[name],
+        "oracle_file": where,
         "oracle_engine_commit": header["engineCommit"],
         "regret_basis": f"oracle ratings from StackRabbit {header['engineCommit']}; agents on "
         f"{engine.ENGINE_COMMIT[:7]}",
@@ -104,7 +115,11 @@ def table(name: str, rep: dict) -> str:
 def main(argv: list[str] | None = None) -> dict:
     p = argparse.ArgumentParser(prog="python -m stackkit_net.bench", description=__doc__)
     p.add_argument("--agent", action="append", required=True, help="depth0, live, module:attr")
-    p.add_argument("--set", choices=["standard", "hard", "both"], default="standard")
+    p.add_argument(
+        "--set", choices=["standard", "hard", "both", "extended", "all"], default="standard"
+    )
+    p.add_argument("--published", type=Path, help="dir of re-rated published oracle files")
+    p.add_argument("--extended", type=Path, help="dir of extended-set oracle batch files")
     p.add_argument("--no-baselines", action="store_true")
     p.add_argument("--rerate", action="store_true", help="equal-precision re-rating (no-op)")
     p.add_argument("--out", type=Path, help="JSON report path (default runs/bench/...)")
@@ -112,14 +127,18 @@ def main(argv: list[str] | None = None) -> dict:
 
     specs = list(dict.fromkeys(args.agent + ([] if args.no_baselines else ["depth0", "live"])))
     built = {s: agents.load(s) for s in specs}
-    sets = ["standard", "hard"] if args.set == "both" else [args.set]
+    sets = {"both": ["standard", "hard"], "all": ["standard", "hard", "extended"]}.get(
+        args.set, [args.set]
+    )
+    if "extended" in sets and not args.extended:
+        p.error("--set extended/all needs --extended DIR")
     if args.rerate:
         print(f"warning: --rerate is a no-op, re-rating {RERATE_NOTE}", file=sys.stderr)
     report = {
         "engine_commit": engine.ENGINE_COMMIT,
         "agents": specs,
         "rerating": RERATE_NOTE,
-        "sets": {s: bench_set(s, specs, built) for s in sets},
+        "sets": {s: bench_set(s, specs, built, args) for s in sets},
     }
     stem = specs[0].replace(":", "_").replace("()", "").replace(".", "_")
     out = args.out or Path("runs/bench") / f"oracle_{stem}_{args.set}.json"

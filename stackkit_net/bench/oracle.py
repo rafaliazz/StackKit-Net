@@ -5,6 +5,9 @@ placement's target is the max over its second placements, carrying that pair's s
 error and playout count (as StackRabbit's run_agent.cpp collapses them). Regret and match are
 measured against these ratings, which come from the engine commit in the oracle header (the
 published files: 677afdf), not necessarily the engine the agents run on.
+
+Sets: StackRabbit's published files (or re-rated copies at our pin, `published_dir`) and the
+extended set (bench/extended.py), loaded from its complete oracle batch files in order.
 """
 
 from __future__ import annotations
@@ -57,7 +60,7 @@ def load(path: str | Path) -> tuple[dict, list[dict]]:
             "lines": r["lines"],
             "cur_piece": r["curPiece"],
             "next_piece": r["nextPiece"],
-            "timeline": header["timeline"],
+            "timeline": r.get("timeline", header["timeline"]),  # extended: per position
             "index": r["index"],
             "ai_mode": r["aiMode"],
             "source": r.get("source", "teacher"),  # published sets come from StackRabbit games
@@ -68,15 +71,39 @@ def load(path: str | Path) -> tuple[dict, list[dict]]:
                 "position": position,
                 "targets": targets,
                 "best": r["best"][0],
+                "best_pair": r["best"],
                 "gap": gap,
                 "gap_se": gap_se,
             }
         )
+    records.sort(key=lambda r: r["index"])  # oracle.py writes in completion order
     return header, records
 
 
-def load_set(name: str) -> tuple[dict, list[dict]]:
+def load_set(name: str, published_dir: Path | None = None) -> tuple[dict, list[dict]]:
+    """A published set, or its copy in `published_dir` (e.g. re-rated at the pin)."""
+    if published_dir:
+        return load(Path(published_dir) / Path(SETS[name]).name)
     return load(engine.engine_dir() / SETS[name])
+
+
+def load_extended(oracle_dir: Path, batch: int = 200) -> tuple[dict, list[dict]]:
+    """Extended set: oracle_dir/batch-NN.jsonl in pre-registered order, up to the first batch
+    that is missing or incomplete (later batches are never used out of order)."""
+    header, records = None, []
+    for k in range(1, 100):
+        path = Path(oracle_dir) / f"batch-{k:02d}.jsonl"
+        if not path.exists():
+            break
+        h, recs = load(path)
+        if len(recs) < batch:
+            break
+        header = header or h | {"batches": 0}
+        header["batches"] += 1
+        records += recs
+    if not records:
+        raise FileNotFoundError(f"no complete oracle batch in {oracle_dir}")
+    return header, records
 
 
 def score(record: dict, key: str | None, rerate: Rerate | None = None) -> dict:

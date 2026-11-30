@@ -12,10 +12,12 @@ Output dir (one round per dir, frozen in config.json):
   games-<session>.jsonl            one line per finished game (seed, moves, lines, top-out)
   labels-<session>-w<NN>.jsonl.gz  labelled records (generate.py's format, so pack.py reads
                                    them) plus dagger_round, query_rule, query reasons
-Rerunning a command resumes it: finished games and labelled positions are skipped.
+Rerunning a command resumes it: finished games and labelled positions are skipped. play and
+label refuse to start while another live process writes OUT (generate.hold).
 
 Usage: python -m stackkit_net.data.dagger play OUT --checkpoint CKPT [--round 1] [--budget N]
-                                       [--height-at-least H]
+                                       [--height-at-least H] [--every K] [--margin-below M]
+                                       [--seed-base S] [--device cpu]
        python -m stackkit_net.data.dagger label OUT [--workers 2]
        python -m stackkit_net.data.dagger status OUT
 """
@@ -38,7 +40,7 @@ from pathlib import Path
 import numpy as np
 
 from stackkit_net import engine
-from stackkit_net.data.generate import DEFAULT_CONFIG, Plan, log, read_jsonl, read_records
+from stackkit_net.data.generate import DEFAULT_CONFIG, Plan, hold, log, read_jsonl, read_records
 from stackkit_net.data.pack import board_rows, cells, max_height
 
 SEED_BASE = 2_000_000  # DAgger seeds: [2M + (round-1) * 100k, +100k); teacher data starts at 1M
@@ -294,6 +296,11 @@ def main(argv=None) -> None:
     ap.add_argument(
         "--height-at-least", type=int, default=QUERY_RULE["height_at_least"], help="play, new round"
     )
+    ap.add_argument("--every", type=int, default=QUERY_RULE["every"], help="play, new round")
+    ap.add_argument(
+        "--margin-below", type=float, default=QUERY_RULE["margin_below"], help="play, new round"
+    )
+    ap.add_argument("--seed-base", type=int, help="play, new round: overrides the round's seeds")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--workers", type=int, default=2)
     a = ap.parse_args(argv)
@@ -301,12 +308,16 @@ def main(argv=None) -> None:
         if not a.checkpoint:
             sys.exit("a new round needs --checkpoint")
         a.out.mkdir(parents=True, exist_ok=True)
-        rule = QUERY_RULE | {"height_at_least": a.height_at_least}
+        rule = {"every": a.every, "margin_below": a.margin_below}
+        rule["height_at_least"] = a.height_at_least
         cfg = round_config(a.round, a.checkpoint, a.budget, rule)
+        if a.seed_base is not None:
+            cfg |= {"seed_base": a.seed_base, "seed_limit": a.seed_base + ROUND_SEEDS}
         (a.out / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
     if a.cmd == "status":
         return status(a.out)
     cfg = load_config(a.out)
+    hold(a.out)
     if a.cmd == "play":
         play(a.out, cfg, a.device)
     else:

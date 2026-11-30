@@ -1,14 +1,21 @@
 """Run StackRabbit's generate_oracle in the Linux Docker image, one position per container.
 
 Input: a StackRabbit benchmark-format JSONL (optional header line with "timeline", then one line
-per position with an explicit "index"). Output: oracle JSONL per StackRabbit's
-src/benchmark/oracle_format.md, with the full pinned engine commit in the header. Position lines
+per position with an explicit "index"; a position's own "timeline" overrides the header's).
+Output: oracle JSONL per StackRabbit's src/benchmark/oracle_format.md, with the full pinned
+engine commit in the header. Input fields the engine does not echo (e.g. "timeline", "source")
+are appended to each position line, so lines stay self-contained. Position lines
 are appended as they finish (completion order, keyed by "index"). Re-running skips positions
 already in the output. A failed job is retried once, then recorded in OUT.failed.jsonl and the run
 exits 1; failed positions are retried on the next run.
 
+--sequence-seed S rates on independent playout sequences (engine_drivers/oracle_reseed, drawn
+from StackRabbit's transition table by mt19937(S)) instead of the canonical batches; the header
+records "sequenceSeed". Used for the oracle self-agreement (ceiling) run.
+
 Build the image first: docker build -f docker/oracle.Dockerfile -t stackkit-oracle .
 Usage: uv run python -m stackkit_net.engine.oracle IN.jsonl OUT.jsonl [--workers N] [--image NAME]
+       [--sequence-seed S]
 """
 
 from __future__ import annotations
@@ -30,9 +37,29 @@ STAMP = "/opt/stackrabbit/stackkit_stamp.txt"
 JOB = (
     "set -e; mkdir -p src/benchmark/data; "
     "cat > src/benchmark/data/hard_benchmark_positions.jsonl; "
-    'generate_oracle "$1" "$1" >&2; '
+    '{cmd} "$1" "$1" >&2; '
     "cat src/benchmark/data/oracle_positions.jsonl"
 )
+
+
+def job_script(sequence_seed: int | None) -> str:
+    cmd = "generate_oracle" if sequence_seed is None else f"oracle_reseed {int(sequence_seed)}"
+    return JOB.format(cmd=cmd)
+
+
+def with_extras(line: str, position: str) -> str:
+    """Engine position line + the input fields it does not echo, keeping the engine's text."""
+    engine_keys = json.loads(line).keys()
+    extras = {k: v for k, v in json.loads(position).items() if k not in engine_keys}
+    if not extras:
+        return line
+    return line[:-1] + "," + json.dumps(extras, separators=(",", ":"))[1:]
+
+
+def job_header(header: str, position: str) -> str:
+    timeline = json.loads(position).get("timeline")
+    # compact: StackRabbit's extractStringField expects the value right after `"timeline":`
+    return header if timeline is None else json.dumps({"timeline": timeline}, separators=(",", ":"))
 
 
 def read_positions(path: Path) -> tuple[str, list[tuple[int, str]]]:
@@ -86,10 +113,12 @@ def check_image(image: str) -> None:
         raise EngineError(f"image {image} built from {r.stdout.strip()}, pin is {ENGINE_COMMIT}")
 
 
-def run_job(image: str, header: str, index: int, line: str, timeout: float):
+def run_job(image: str, header: str, index: int, line: str, timeout: float, script: str = ""):
     """(oracle header dict, raw oracle line, seconds) for one position; EngineError on failure."""
     name = f"stackkit-oracle-{os.getpid()}-{index}-{time.monotonic_ns()}"
-    cmd = ["docker", "run", "--rm", "-i", "--name", name, image, "sh", "-c", JOB, "job", str(index)]
+    script = script or job_script(None)
+    cmd = ["docker", "run", "--rm", "-i", "--name", name, image, "sh", "-c", script, "job"]
+    cmd.append(str(index))
     start = time.monotonic()
     try:
         r = subprocess.run(
@@ -102,12 +131,15 @@ def run_job(image: str, header: str, index: int, line: str, timeout: float):
     if r.returncode != 0:
         raise EngineError(f"position {index}: exit {r.returncode}: {r.stderr.strip()[-500:]}")
     # Keep the engine's own text for position lines: it prints ratings with %.2f.
-    records = [(raw, json.loads(raw)) for raw in r.stdout.splitlines() if raw.strip()]
+    try:  # any bad output is this position's failure (retried, logged), never the whole run's
+        records = [(raw, json.loads(raw)) for raw in r.stdout.splitlines() if raw.strip()]
+    except ValueError as e:
+        raise EngineError(f"position {index}: unparsable output ({e}): {r.stdout[:300]!r}") from e
     lines = [raw for raw, rec in records if rec.get("index") == index]
     headers = [rec for _, rec in records if rec.get("type") == "oracle"]
     if len(lines) != 1 or len(headers) != 1:
         raise EngineError(f"position {index}: unexpected output: {r.stdout[:300]!r}")
-    return headers[0], lines[0], seconds
+    return headers[0], with_extras(lines[0], line), seconds
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -117,6 +149,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--workers", type=int, default=os.cpu_count())
     ap.add_argument("--image", default=IMAGE)
     ap.add_argument("--timeout", type=float, default=3600, help="seconds per position")
+    ap.add_argument("--sequence-seed", type=int, help="independent playout sequences (ceiling)")
     args = ap.parse_args(argv)
 
     header, positions = read_positions(args.positions)
@@ -126,13 +159,16 @@ def main(argv: list[str] | None = None) -> int:
     if not todo:
         return 0
     check_image(args.image)
+    script = job_script(args.sequence_seed)
+    per_position = any("timeline" in json.loads(line) for _, line in positions)
 
     def attempt(index, line):
+        job = (args.image, job_header(header, line), index, line, args.timeout, script)
         try:
-            return run_job(args.image, header, index, line, args.timeout)
+            return run_job(*job)
         except EngineError as e:
             print(f"retrying: {e}", file=sys.stderr, flush=True)
-            return run_job(args.image, header, index, line, args.timeout)
+            return run_job(*job)
 
     failed = []
     fail_path = args.out.with_name(args.out.name + ".failed.jsonl")
@@ -158,6 +194,14 @@ def main(argv: list[str] | None = None) -> int:
                     "date": time.strftime("%Y-%m-%d"),
                     "notes": "generate_oracle in docker/oracle.Dockerfile (Linux g++)",
                 }
+                if per_position:
+                    oracle_header["timeline"] = "per-position"
+                if args.sequence_seed is not None:
+                    oracle_header["sequenceSeed"] = args.sequence_seed
+                    oracle_header["notes"] = (
+                        "engine_drivers/oracle_reseed (generate_oracle on independent playout "
+                        f"sequences, mt19937({args.sequence_seed})) in docker/oracle.Dockerfile"
+                    )
                 out.write(json.dumps(oracle_header, separators=(",", ":")) + "\n")
             out.write(line + "\n")
             out.flush()
