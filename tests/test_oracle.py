@@ -37,7 +37,7 @@ def test_read_positions(tmp_path):
 
 def test_per_position_timeline_extras_and_reseed_command():
     pos = '{"index":4,"board":"20,,0","timeline":"X...","source":"student","seed":6000001}'
-    assert json.loads(oracle.job_header('{"timeline":"X....."}', pos)) == {"timeline": "X..."}
+    assert oracle.job_header('{"timeline":"X....."}', pos) == '{"timeline":"X..."}'  # compact
     assert oracle.job_header("H", '{"index":1}') == "H"  # no own timeline: the file header
     line = '{"index":4,"board":"20,,0","bestRating":31.40}'
     out = oracle.with_extras(line, pos)

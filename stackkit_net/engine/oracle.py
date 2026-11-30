@@ -58,7 +58,8 @@ def with_extras(line: str, position: str) -> str:
 
 def job_header(header: str, position: str) -> str:
     timeline = json.loads(position).get("timeline")
-    return header if timeline is None else json.dumps({"timeline": timeline})
+    # compact: StackRabbit's extractStringField expects the value right after `"timeline":`
+    return header if timeline is None else json.dumps({"timeline": timeline}, separators=(",", ":"))
 
 
 def read_positions(path: Path) -> tuple[str, list[tuple[int, str]]]:
@@ -130,7 +131,10 @@ def run_job(image: str, header: str, index: int, line: str, timeout: float, scri
     if r.returncode != 0:
         raise EngineError(f"position {index}: exit {r.returncode}: {r.stderr.strip()[-500:]}")
     # Keep the engine's own text for position lines: it prints ratings with %.2f.
-    records = [(raw, json.loads(raw)) for raw in r.stdout.splitlines() if raw.strip()]
+    try:  # any bad output is this position's failure (retried, logged), never the whole run's
+        records = [(raw, json.loads(raw)) for raw in r.stdout.splitlines() if raw.strip()]
+    except ValueError as e:
+        raise EngineError(f"position {index}: unparsable output ({e}): {r.stdout[:300]!r}") from e
     lines = [raw for raw, rec in records if rec.get("index") == index]
     headers = [rec for _, rec in records if rec.get("type") == "oracle"]
     if len(lines) != 1 or len(headers) != 1:
