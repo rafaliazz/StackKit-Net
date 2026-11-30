@@ -45,6 +45,22 @@ default 3600 s) is retried once. If it fails again it is logged to `oracle.jsonl
 the run exits 1, and the next run tries it again. Tests marked `docker` are skipped unless the
 `stackkit-oracle` image exists. The comparison test also needs `STACKKIT_ENGINE_DIR`.
 
+A position line may carry its own `timeline` (overrides the header's); input fields the engine
+does not echo (our `source`, `seed`, `move` tags) are appended to its oracle line.
+`--sequence-seed S` rates on independent playout sequences instead of the canonical batches
+(`engine_drivers/oracle_reseed.cpp`: `generate_oracle` unchanged, with fresh sequence batches
+drawn from StackRabbit's transition table by `mt19937(S)`), for the oracle self-agreement ceiling.
+
+### Extended oracle set
+
+`stackkit_net.bench.extended sample` draws held-out positions (2/3 from new teacher games, 1/3
+from student games), checks their game seeds against every training dataset, and writes them
+once, in a fixed random order, as `positions.jsonl` (+ `.sha256`) and batches of 200.
+`scripts/oracle_ext_chain.ps1` runs the whole build detached and resumably: positions, pilot
+batch, ceiling run and report (`extended ceiling`), batches 2..10, and StackRabbit's 400
+published positions re-rated at the pin. `python -m stackkit_net.bench --set all --published DIR
+--extended DIR` scores against those files.
+
 See [LICENSING.md](LICENSING.md) for StackRabbit's licence status.
 
 ## Training data (teacher games + labels)

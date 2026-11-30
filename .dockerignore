@@ -1,4 +1,5 @@
 *
 !stackkit_net/
 !scripts/build_engine.py
+!engine_drivers/
 **/__pycache__

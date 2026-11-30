@@ -24,6 +24,21 @@ def decode_board(compressed: str) -> str:
     return "".join(rows)
 
 
+def encode_board(board: str) -> str:
+    """200-char 0/1 board (row 0 = top) -> StackRabbit's compressed form (decode_board's inverse:
+    leading empty rows, 5-bit char pairs per row, trailing right-well rows)."""
+    rows = [board[i : i + 10] for i in range(0, 200, 10)]
+    empty = next((i for i, r in enumerate(rows) if "1" in r), 20)
+    well = 0
+    while well < 20 - empty and rows[19 - well] == "1" * 9 + "0":
+        well += 1
+    middle = "".join(
+        BOARD_ENCODING[int(r, 2) >> 5] + BOARD_ENCODING[int(r, 2) & 31]
+        for r in rows[empty : 20 - well]
+    )
+    return f"{empty},{middle},{well}"
+
+
 def encode_request(
     board: str,
     level: int,

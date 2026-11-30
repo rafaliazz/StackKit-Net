@@ -39,3 +39,13 @@ def ci(x: np.ndarray, seed: int = SEED) -> list[float] | None:
         return None
     lo, hi = np.percentile(bootstrap_means(x, seed), [2.5, 97.5])
     return [float(lo), float(hi)]
+
+
+def wilson(k: int, n: int, z: float = 1.959964) -> list[float] | None:
+    """Wilson score 95% interval for k successes in n trials."""
+    if n == 0:
+        return None
+    p = k / n
+    centre = (p + z * z / (2 * n)) / (1 + z * z / n)
+    half = z * np.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / (1 + z * z / n)
+    return [float(centre - half), float(centre + half)]
