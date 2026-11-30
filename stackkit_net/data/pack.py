@@ -213,23 +213,35 @@ def pack(src: Path, dst: Path, until: dict | None = None) -> dict:
 def load(*dsts: Path) -> dict:
     """All chunks of one or more packed dirs (e.g. teacher data plus DAgger rounds)
     concatenated, plus `off` (first candidate of each position). Chunks packed before rounds
-    existed get round 0. Refuses dirs that share a game seed, so the by-seed split stays by game."""
-    chunks, seen = [], set()
+    existed get round 0. Refuses dirs that share a game seed, so the by-seed split stays by game.
+    Reads one array at a time across chunks, so host RAM peaks at the result plus one array's
+    chunks (not all chunks plus the result: ~2x the packed size, 1M positions ~ 1.1 GB)."""
+    paths, seen = [], set()
     for dst in dsts:
-        own = [dict(np.load(p)) for p in sorted(Path(dst).glob("chunk-*.npz"))]
+        own = sorted(Path(dst).glob("chunk-*.npz"))
         if not own:
             raise FileNotFoundError(f"no packed chunks in {dst}")
-        seeds = set(np.concatenate([c["seed"] for c in own]).tolist())
+        seeds = set(np.concatenate([_array(p, "seed") for p in own]).tolist())
         if shared := seeds & seen:
             raise ValueError(f"{dst} shares {len(shared)} game seeds with earlier dirs")
         seen |= seeds
-        for c in own:
-            c.setdefault("round", np.zeros(len(c["ncand"]), dtype=np.uint8))
-        chunks += own
-    keys = set.intersection(*(set(c) for c in chunks))  # e.g. depth0 only if every dir has it
-    data = {k: np.concatenate([c[k] for c in chunks]) for k in chunks[0] if k in keys}
+        paths += own
+    names = []
+    for p in paths:
+        with np.load(p) as z:
+            names.append(list(dict.fromkeys([*z.files, "round"])))
+    keys = set.intersection(*map(set, names))  # e.g. depth0 only if every dir has it
+    data = {k: np.concatenate([_array(p, k) for p in paths]) for k in names[0] if k in keys}
     data["off"] = np.concatenate([[0], np.cumsum(data["ncand"], dtype=np.int64)[:-1]])
     return data
+
+
+def _array(path: Path, key: str) -> np.ndarray:
+    """One array of a chunk; `round` defaults to 0 (chunks packed before rounds existed)."""
+    with np.load(path) as z:
+        if key == "round" and key not in z.files:
+            return np.zeros(len(z["ncand"]), dtype=np.uint8)
+        return z[key]
 
 
 def is_val(seed, frac: float = 0.05):

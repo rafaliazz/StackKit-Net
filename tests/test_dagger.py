@@ -75,6 +75,23 @@ def test_load_drops_arrays_not_in_every_dir(tmp_path):
     assert "depth0" in pack.load(tmp_path / "b")
 
 
+def test_load_concatenates_chunks_per_array(tmp_path):
+    rng = np.random.default_rng(0)
+    chunks = []
+    for i, n in enumerate((3, 5)):
+        ncand = rng.integers(1, 4, n).astype(np.uint8)
+        c = {"seed": np.arange(n) + 10 * i, "ncand": ncand, "rating": rng.random(ncand.sum())}
+        if i:
+            c["round"] = np.ones(n, dtype=np.uint8)  # the first chunk predates rounds
+        np.savez(tmp_path / f"chunk-{i:05d}.npz", **c)
+        chunks.append(c)
+    d = pack.load(tmp_path)
+    for k in ("seed", "ncand", "rating"):
+        assert (d[k] == np.concatenate([c[k] for c in chunks])).all()
+    assert d["round"].tolist() == [0] * 3 + [1] * 5
+    assert d["off"].tolist() == [0, *np.cumsum(d["ncand"])[:-1]]
+
+
 @pytest.mark.engine
 def test_student_game_step_matches_afterstates():
     exe = engine.binary("student_game")

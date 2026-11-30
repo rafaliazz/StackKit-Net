@@ -278,6 +278,7 @@ def main(argv=None) -> None:
     cand_tr = np.repeat(~val, d["ncand"])
     dt_tr = d["dt"][cand_tr].astype(np.float32)
     dt_mean, dt_std = dt_tr.mean(0).tolist(), (dt_tr.std(0) + 1e-3).tolist()
+    del dt_tr  # ~0.8 GB of host RAM at 1M positions
     gap = top_gap(d["rating"], d["off"], d["ncand"])
     finite = gap[np.isfinite(gap)]
     header = {
@@ -308,6 +309,7 @@ def main(argv=None) -> None:
         else sample_weights(d["height"][tr_idx], gap[tr_idx], a.close_gap, a.close_boost)
     )
     weights = torch.as_tensor(weights, device=a.device)
+    del d, gap  # training reads only the device copies; frees ~1.1 GB of host RAM at 1M
 
     net = build(a, dt_mean, dt_std).to(a.device)
     opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=a.weight_decay)
