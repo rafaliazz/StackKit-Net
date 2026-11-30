@@ -12,13 +12,15 @@ Output dir (one config per dir, frozen in config.json):
 Rerunning the same command resumes: finished games are skipped, unfinished ones replay
 (deterministic) and label only after their last written move, so no position appears twice.
 
-Usage: python -m stackkit_net.data.generate OUT [--workers N] [--target N]   (run or resume)
+Usage: python -m stackkit_net.data.generate OUT [--workers N] [--target N] [--seed-base S]
+       (run or resume; refuses to start while another live process writes OUT)
        python -m stackkit_net.data.generate OUT --status
 """
 
 from __future__ import annotations
 
 import argparse
+import atexit
 import gzip
 import json
 import os
@@ -43,6 +45,53 @@ DEFAULT_CONFIG = {
     "label": {"playouts": 400, "length": 6, "breadth": 1156},
 }
 MAX_ATTEMPTS = 3
+
+
+def pid_alive(pid: int) -> bool:
+    if sys.platform == "win32":  # os.kill(pid, 0) would terminate the process on Windows
+        import ctypes
+
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return ctypes.GetLastError() == 5  # access denied: exists, owned by someone else
+        code = ctypes.c_ulong()
+        k32.GetExitCodeProcess(h, ctypes.byref(code))
+        k32.CloseHandle(h)
+        return code.value == 259  # STILL_ACTIVE
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def hold(out: Path) -> Path:
+    """Single-writer guard: take `out`/.writer.lock (our PID) or exit if a live process holds it.
+    A lock left by a dead PID is taken over; ours is removed at exit.
+    ponytail: a recycled PID makes a stale lock look live; delete the file by hand then."""
+    lock = out / ".writer.lock"
+    for _ in range(2):
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            try:
+                pid = int(lock.read_text())
+            except FileNotFoundError:
+                continue  # released meanwhile
+            except ValueError:  # empty: its owner is between create and write
+                sys.exit(f"{lock} has no PID yet; retry, or delete it if no writer is running")
+            if pid != os.getpid() and pid_alive(pid):
+                sys.exit(f"{out} is held by live process {pid} ({lock}); refusing a second writer")
+            lock.unlink(missing_ok=True)  # stale: take it over
+            continue
+        os.write(fd, str(os.getpid()).encode())
+        os.close(fd)
+        atexit.register(lock.unlink, missing_ok=True)
+        return lock
+    sys.exit(f"could not take {lock}: another process raced for it")
 
 
 def cells(cfg: dict) -> list[tuple[int, str, float]]:
@@ -223,16 +272,20 @@ def load_state(out: Path) -> tuple[list, set]:
     return records, finished
 
 
-def load_config(out: Path, target: int | None) -> dict:
+def load_config(out: Path, target: int | None, seed_base: int | None = None) -> dict:
     path = out / "config.json"
     if path.exists():
         cfg = json.loads(path.read_text())
         if target is not None and target != cfg["target"]:
             sys.exit(f"{path} has target {cfg['target']}; edit it to change the target")
+        if seed_base is not None and seed_base != cfg["seed_base"]:
+            sys.exit(f"{path} has seed_base {cfg['seed_base']}")
     else:
         cfg = DEFAULT_CONFIG | {"engine_commit": engine.ENGINE_COMMIT}
         if target is not None:
             cfg["target"] = target
+        if seed_base is not None:
+            cfg["seed_base"] = seed_base
         out.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(cfg, indent=2) + "\n")
     if cfg["engine_commit"] != engine.ENGINE_COMMIT:
@@ -256,11 +309,13 @@ def main(argv=None) -> None:
     ap.add_argument("out", type=Path)
     ap.add_argument("--workers", type=int, default=12)
     ap.add_argument("--target", type=int, help="positions; only when creating the dataset")
+    ap.add_argument("--seed-base", type=int, help="first game seed; only when creating the dataset")
     ap.add_argument("--status", action="store_true", help="print progress and exit")
     a = ap.parse_args(argv)
     if a.status:
         return status(a.out)
-    cfg = load_config(a.out, a.target)
+    cfg = load_config(a.out, a.target, a.seed_base)
+    hold(a.out)
     exe = engine.binary("teacher_game")  # refuses a build whose stamp is not the pin
     plan = Plan(cfg, *load_state(a.out))
     session = f"{time.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}"  # never reuse a killed run's files
