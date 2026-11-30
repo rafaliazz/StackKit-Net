@@ -2,8 +2,8 @@
 # output is complete, a step's real exit code is checked (no pipes), and the expected output is
 # verified; the first failure stops the chain with its exit code in the log.
 #
-# Start (detached from any terminal or session):
-#   Invoke-CimMethod Win32_Process Create @{CommandLine='powershell -NoProfile -ExecutionPolicy Bypass -File <this> -Repo <worktree> -Data <data\oracle-ext>'}
+# Start (detached from any terminal or session; chain.err catches the script's own errors):
+#   Invoke-CimMethod Win32_Process Create @{CommandLine='cmd /c powershell -NoProfile -ExecutionPolicy Bypass -File <this> -Repo <worktree> -Data <data\oracle-ext> 2> <data\oracle-ext>\chain.err'}
 # Check: Get-Content <Data>\chain.log -Tail 20   (per-step output in <Data>\logs\)
 # Stop:  taskkill /PID <pid in chain.pid> /T /F; then docker ps -q --filter name=stackkit-oracle | % { docker rm -f $_ }
 # Resume: start it again; finished steps are skipped and the oracle runner skips done positions.
@@ -22,7 +22,12 @@ New-Item -ItemType Directory -Force "$Data\logs", "$Data\oracle", "$Data\ceiling
 $log = "$Data\chain.log"
 $PID | Set-Content "$Data\chain.pid"
 
-function Log($msg) { "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $msg" | Add-Content $log }
+function Log($msg) {  # a reader (tail, an editor) may hold the file briefly: retry, never die
+  $line = "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $msg`r`n"
+  foreach ($i in 1..30) {
+    try { [IO.File]::AppendAllText($log, $line); return } catch { Start-Sleep -Milliseconds 500 }
+  }
+}
 
 function Positions($file) {  # position lines (with "index") in a JSONL file, 0 if missing
   if (-not (Test-Path $file)) { return 0 }
@@ -46,8 +51,8 @@ function Expect($name, $file, $n) {
 }
 
 function WaitForWriter($dir) {  # another live writer (e.g. a run started by hand) holds the dir
-  while (Test-Path "$dir\.writer.lock") {
-    $owner = [int](Get-Content "$dir\.writer.lock" -Raw)
+  while ($true) {
+    try { $owner = [int](Get-Content "$dir\.writer.lock" -Raw -ErrorAction Stop) } catch { break }  # gone
     if (-not (Get-Process -Id $owner -ErrorAction SilentlyContinue)) { break }
     Log "waiting for writer $owner on $dir"
     Start-Sleep 60
