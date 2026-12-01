@@ -54,8 +54,8 @@ class Fake(S.Search):
     """Search without the engine or network: root logits fixed, afterstates per root board,
     V(b | p) read from a table indexed by b's lines-cleared count."""
 
-    def __init__(self, k, after, vtable):
-        self.k, self.after, self.vtable = k, after, vtable
+    def __init__(self, k, after, vtable, reward=False):
+        self.k, self.after, self.vtable, self.reward = k, after, vtable, reward
         self.engine = lambda board, level, lines, cur, tl: self.after[board]
 
     def values(self, bits, cleared, dt, level, lines, tlen):
@@ -94,6 +94,26 @@ def test_rerank_is_limited_to_top_k_and_weighted_by_chance(root):
         assert order[2:] == ["0|2|0", "0|3|0"]  # terminal, then outside the top-k
     keys, scores, _ = Fake(1, after, vtable).evaluate(pos | {"next_piece": 4}, placements)
     assert keys[int(np.argmax(scores))] == "0|0|0"  # k = 1 is the policy's argmax
+
+
+def test_root_reward_counts_the_kept_placements_own_line_clears(root):
+    placements, after, vtable = root
+    placements = [placements[0], placements[1][:1] + (4,) + placements[1][2:], *placements[2:]]
+    pos = {"board": EMPTY, "level": 18, "lines": 0, "cur_piece": 2, "next_piece": 0}
+    pos |= {"timeline": "X....."}
+    for reward, best in ((False, "0|0|0"), (True, "0|1|0")):  # 3.125 + 50 (tetris) > 5
+        keys, scores, _ = Fake(3, after, vtable, reward).evaluate(pos, placements)
+        assert keys[int(np.argmax(scores))] == best
+        assert scores[2] < -1e5  # terminal stays terminal
+
+
+@pytest.mark.engine
+def test_reward_constants_match_engine_source():
+    src = engine_dir() / "src" / "backend" / "params.hpp"
+    text = src.read_text()
+    main = text[text.index("MAIN_WEIGHTS") :]
+    assert float(re.search(r"tetrisCoef= \*/ (-?[\d.]+)", main).group(1)) == S.TETRIS_REWARD
+    assert float(re.search(r"case SAFE:\s*return (-?\d+)", text).group(1)) == S.BURN_PER_LINE
 
 
 @pytest.mark.engine

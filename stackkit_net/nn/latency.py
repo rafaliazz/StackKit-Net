@@ -47,9 +47,12 @@ def main(argv=None) -> None:
     ap.add_argument("--n", type=int, default=1000)
     ap.add_argument("--threads", type=int, default=1)
     ap.add_argument("--search", type=int, default=0, help="search-wrapper mode with this k")
+    ap.add_argument("--reward", action="store_true", help="search with the root reward")
     a = ap.parse_args(argv)
     torch.set_num_threads(a.threads)
-    agent = Search(a.checkpoint, a.search) if a.search else Agent(a.checkpoint, "cpu")
+    agent = (
+        Search(a.checkpoint, a.search, reward=a.reward) if a.search else Agent(a.checkpoint, "cpu")
+    )
     pos = positions(a.dataset, a.n)
     for p in pos[:20]:  # warm-up
         agent.evaluate(p, agent.placements(p))
@@ -80,7 +83,7 @@ def main(argv=None) -> None:
     print(
         json.dumps(
             {
-                "mode": f"search-k{a.search}" if a.search else "policy",
+                "mode": f"search-{'reward-' * a.reward}k{a.search}" if a.search else "policy",
                 "positions": len(pos),
                 "threads": a.threads,
                 "mean_candidates": round(float(np.mean(ncand)), 1),
