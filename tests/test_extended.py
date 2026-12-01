@@ -44,6 +44,16 @@ def test_load_extended_stops_at_first_incomplete_batch(tmp_path):
     assert header["batches"] == 2 and [r["index"] for r in recs] == [1, 2, 3, 4]
 
 
+def test_unrated_positions_are_skipped_but_complete_their_batch(tmp_path):
+    dead = json.dumps({"index": 2, "board": "20,,0", "level": 29, "lines": 0, "curPiece": 0,
+                       "nextPiece": 1, "aiMode": -1, "best": None, "ratings": []})  # fmt: skip
+    write_oracle(tmp_path / "batch-01.jsonl", [oracle_line(1, RAT), dead])
+    write_oracle(tmp_path / "batch-02.jsonl", [oracle_line(i, RAT) for i in (3, 4)])
+    header, recs = oracle.load_extended(tmp_path, batch=2)
+    assert header["batches"] == 2 and header["unrated"] == 1
+    assert [r["index"] for r in recs] == [1, 3, 4]
+
+
 def test_wilson():
     assert stats.wilson(0, 0) is None
     lo, hi = stats.wilson(160, 200)

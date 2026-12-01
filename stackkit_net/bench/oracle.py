@@ -43,8 +43,12 @@ def load(path: str | Path) -> tuple[dict, list[dict]]:
     lines = Path(path).read_text().splitlines()
     header = json.loads(lines[0])
     records = []
+    header["unrated"] = 0  # no legal (first, second) pair: nothing to score, so skipped
     for line in lines[1:]:
         r = json.loads(line)
+        if not r["ratings"]:
+            header["unrated"] += 1
+            continue
         targets: dict[str, tuple[float, float, int]] = {}
         for first, _second, rating, se, n in r["ratings"]:  # sorted best-first
             targets.setdefault(first, (rating, se, n))
@@ -96,10 +100,11 @@ def load_extended(oracle_dir: Path, batch: int = 200) -> tuple[dict, list[dict]]
         if not path.exists():
             break
         h, recs = load(path)
-        if len(recs) < batch:
+        if len(recs) + h["unrated"] < batch:  # unrated positions still count towards a batch
             break
-        header = header or h | {"batches": 0}
+        header = header or h | {"batches": 0, "unrated": 0}
         header["batches"] += 1
+        header["unrated"] += h["unrated"]
         records += recs
     if not records:
         raise FileNotFoundError(f"no complete oracle batch in {oracle_dir}")
