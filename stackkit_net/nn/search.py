@@ -43,10 +43,6 @@ for _n in range(7):
     for _i, _p in enumerate(TABLE_TO_PIECE):
         TRANSITION[_n, _p] = TABLE_64[PIECE_TO_TABLE[_n]][_i] / 64
 
-# StackRabbit's own reward for the root placement's line clears (eval.cpp getLineClearFactor
-# with MAIN_WEIGHTS tetrisCoef and the "safe" aggression burnCoef, params.hpp; LINEOUT mode
-# ignored). The teacher's ratings, and so V(b), include b's reward but not a's.
-TETRIS_REWARD, BURN_PER_LINE = 50.0, -9.0
 TERMINAL = -1e6  # a kept placement after which the next piece cannot be placed
 OUTSIDE = -1e9  # offset for placements outside the top-k (keeps their policy order)
 
@@ -80,13 +76,11 @@ def backup(values: np.ndarray, groups: np.ndarray, k: int, nxt: int) -> np.ndarr
 class Search(Agent):
     """model.Agent plus the expectimax re-ranking of its top-k placements."""
 
-    def __init__(self, checkpoint, k: int = 5, device: str = "cpu", reward: bool = False):
-        """reward: add the root placement's own line-clear reward to its backed-up score
-        (mode "search-reward-kK"); off = the plain E_p[max_b V] backup ("search-kK")."""
+    def __init__(self, checkpoint, k: int = 5, device: str = "cpu"):
         super().__init__(checkpoint, device)
         if not isinstance(self.model, Net) or self.model.depth0:
             raise ValueError("search needs a Net with a value head and no depth-0 input")
-        self.k, self.reward = k, reward
+        self.k = k
 
     @torch.inference_mode()
     def evaluate(self, position: dict, placements: list, d0=None):
@@ -117,10 +111,6 @@ class Search(Agent):
             v = self.values(np.concatenate(bits), np.concatenate(cleared),
                             np.concatenate(dt), lv, ln, len(p["timeline"]))  # fmt: skip
             score = backup(v, np.array(groups), k, n)
-            if self.reward:
-                c = np.array([placements[i][1] for i in kept])
-                r = np.where(c == 4, TETRIS_REWARD, BURN_PER_LINE * c)
-                score = np.where(score == TERMINAL, TERMINAL, score + r)
         else:
             score = np.full(k, TERMINAL)
         out = logits.astype(np.float64) + OUTSIDE
