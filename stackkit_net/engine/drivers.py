@@ -60,9 +60,16 @@ class Afterstates:
     def __call__(
         self, board: str, level: int, lines: int, cur_piece: int, timeline: str
     ) -> list[tuple[str, int, list[int], list[int]]]:
+        self.send(board, level, lines, cur_piece, timeline)
+        return self.recv()
+
+    def send(self, board: str, level: int, lines: int, cur_piece: int, timeline: str) -> None:
+        """Write one request without waiting, so several processes can work in parallel."""
         if len(board) != 200 or set(board) - {"0", "1"}:
             raise ValueError("board must be 200 characters of 0/1")
         self.proc.stdin.write(f"{board}|{level}|{lines}|{cur_piece}|{timeline}|\n")
+
+    def recv(self) -> list[tuple[str, int, list[int], list[int]]]:
         out = json.loads(self.proc.stdout.readline() or '{"error":"afterstates exited"}')
         if "error" in out:
             raise EngineError(f"afterstates: {out['error']}")
