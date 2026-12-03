@@ -109,8 +109,8 @@ def cmd_eval(a) -> int:
         cfg = play_cfg(a, modes[mode], f"{mode}-n{modes[mode]}" if modes[mode] else "1ply")
         held = HELD_OUT[: a.games]
         speed[mode] = play_games(a.net, held, out, cfg, None, a.concurrency, a.workers)
-        if len(G.games(out)) != len(held):
-            raise SystemExit(f"{out}: expected {len(held)} games")
+        if not {g["seed"] for g in held} <= set(G.games(out)):
+            raise SystemExit(f"{out}: some of the {len(held)} held-out games are missing")
     summary = {"net": str(a.net), "modes": modes, "game_speed": speed, "oracle": {},
                "games": {}, "vs_baselines": {}}  # fmt: skip
     base = json.loads(a.baseline_report.read_text()) if a.baseline_report else None

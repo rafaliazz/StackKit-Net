@@ -23,9 +23,10 @@ from stackkit_net.nn import model as M
 from stackkit_net.stage2.gumbel import Expansion, Request, drive, search
 
 CELLS = [(18, "X....."), (18, "X..."), (19, "X....."), (19, "X..."), (29, "X....."), (29, "X...")]
-# The 150 held-out game seeds of runs/scratch/select_test.py (k = 25..49 of the 2,050,000 range).
+# Held-out game seeds: the first 150 are runs/scratch/select_test.py's (k = 25..49 of the
+# 2,050,000 range); k = 50..74 (2,050,300-2,050,449, unused by any data or eval) extend it to 300.
 HELD_OUT = [{"seed": 2_050_000 + k * 6 + c, "level": lv, "timeline": tl}
-            for k in range(25, 50) for c, (lv, tl) in enumerate(CELLS)]  # fmt: skip
+            for k in range(25, 75) for c, (lv, tl) in enumerate(CELLS)]  # fmt: skip
 CHUNK = 8192  # boards per trunk pass
 
 

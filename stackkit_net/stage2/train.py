@@ -26,9 +26,11 @@ SELFPLAY_POS = ("seed", "level", "lines", "next", "tlen", "ncand", "chosen", "z"
 SELFPLAY_CAND = ("bits", "dt", "cleared", "target")
 
 
-def load_selfplay(dirs: list[Path]) -> dict:
-    """All game-*.npz of the given self-play dirs, in Data's layout (`soft` = log target)."""
-    files = sorted(f for d in dirs for f in Path(d).glob("game-*.npz") if ".tmp" not in f.name)
+def load_selfplay(dirs: list[Path], files: list[Path] | None = None) -> dict:
+    """All game-*.npz of the given self-play dirs (or exactly `files`), in Data's layout
+    (`soft` = log target)."""
+    if files is None:
+        files = sorted(f for d in dirs for f in Path(d).glob("game-*.npz") if ".tmp" not in f.name)
     if not files:
         raise FileNotFoundError(f"no self-play games in {dirs}")
     out = {}
@@ -72,13 +74,21 @@ def step_losses(net, sp, kick, a) -> tuple[torch.Tensor, dict]:
     out["reward"], out["reward_acc"] = reward_loss(rout, feats)
     total = out["kl_search"] + a.value_weight * out["value"] + a.reward_weight * out["reward"]
     if kick is not None and a.kl_weight > 0:
-        kb, kf, kdt, _, rating, kmask, _ = kick
-        kl, _, kr = net.outputs(net.pooled(kb), kf, kdt)
-        teacher = policy_target(rating, kmask, a.tau, a.rating_floor)
-        out["kl_teacher"] = listwise_kl(spread(kl, kmask), teacher, kmask)
-        out["reward_kick"], _ = reward_loss(kr, kf)
-        total = total + a.kl_weight * out["kl_teacher"] + a.reward_weight * out["reward_kick"]
+        kick_total, kick_out = kick_losses(net, kick, a)
+        total = total + kick_total
+        out |= kick_out
     return total, out
+
+
+def kick_losses(net, kick, a) -> tuple[torch.Tensor, dict]:
+    """The Kickstarting part of step_losses (teacher batch): KL to StackRabbit's soft label plus
+    the reward head's loss."""
+    kb, kf, kdt, _, rating, kmask, _ = kick
+    kl, _, kr = net.outputs(net.pooled(kb), kf, kdt)
+    teacher = policy_target(rating, kmask, a.tau, a.rating_floor)
+    out = {"kl_teacher": listwise_kl(spread(kl, kmask), teacher, kmask)}
+    out["reward_kick"], _ = reward_loss(kr, kf)
+    return a.kl_weight * out["kl_teacher"] + a.reward_weight * out["reward_kick"], out
 
 
 def train(a) -> dict:
