@@ -11,16 +11,20 @@ Processes (all read ROOT/config.json, written on the first run from DEFAULTS + -
              reload the newest learner checkpoint. Every finished game is written to
              ROOT/replay/actor-K/game-<seed>.npz (training arrays) and a line in games.jsonl.
              Seeds: seed0 + K * 1,000,000 upwards, the next one persisted before it is played
-             (never reused, also across restarts).
+             (never reused, also across restarts). Start cell: the CELLS cycle, or a seeded draw
+             from `start_mix` {"level/timeline": weight} (play.start_cell).
   learner    one continuous training process on the newest `window_games` games (reloaded at
              every checkpoint) plus the Kickstarting batch from StackRabbit labels, weight
-             kl0 * 0.5 ** (step / kl_half_life), floored at kl_floor. Saves ROOT/ckpt/step-N.pt
-             every `ckpt_every` steps (all kept: 0.7 MB each) and its optimizer state. Waits when
+             kl0 * 0.5 ** ((step + kl_step_offset) / kl_half_life), floored at kl_floor. Saves
+             ROOT/ckpt/step-N.pt every `ckpt_every` steps (all kept: 0.7 MB each) and its
+             optimizer state. Waits when
              step * batch exceeds replay_ratio x the positions played so far.
   evaluator  takes the newest checkpoint not yet evaluated, evaluates it (stage2 eval: oracle
              sets + `eval_games` held-out seeds, 1-ply and with search) into ROOT/evals/step-N,
-             and promotes it when it is non-inferior to the best WITH SEARCH (paired extended-set
-             regret and held-out games, `margin`); 1-ply is reported only. Best: ROOT/best.json.
+             and promotes it, WITH SEARCH, by `promotion`: "noninferior" (v1: paired extended-set
+             regret and held-out lines non-inferior, `margin`) or "survival" (v2: level->=29
+             top-out hazard significantly lower, regret not significantly worse; gate.py); 1-ply
+             is reported only. Held-out games are capped at eval_max_moves. Best: best.json.
              By default (eval_mode "thread") it runs as a thread of the learner process: each
              CUDA process costs 3-4 GB of host commit on Windows, and two fit above the guard.
   supervisor starts and restarts the others (5 crashes of one process in an hour stop the run),
@@ -84,6 +88,12 @@ DEFAULTS = {
     "gpu_gb": {"actor": 0.6, "learner": 1.8, "evaluator": 0.7},
     "eval_mode": "thread",  # or "process" (a third CUDA process: needs ~4 GB more host commit)
     "min_commit_gb": 3.2,
+    # v2 keys; these defaults keep v1's behaviour (runs/stage2-async)
+    "start_mix": None,  # {"level/timeline": weight}; None = the 6 CELLS in turn
+    "kl_step_offset": 0,  # schedule age of the start network (v2: 16000, its v1 step)
+    "eval_max_moves": 1000,
+    "promotion": "noninferior",  # or "survival"
+    "init_eval_files": ["oracle.json", "games-1ply.jsonl", "games-search.jsonl"],
 }
 GAMMA = 0.995
 BELOW_NORMAL = 0x00004000
@@ -176,7 +186,8 @@ def window(files: list[Path], n: int) -> list[Path]:
 
 
 def kl_weight(step: int, cfg: dict) -> float:
-    return max(cfg["kl_floor"], cfg["kl0"] * 0.5 ** (step / cfg["kl_half_life"]))
+    age = step + cfg.get("kl_step_offset", 0)
+    return max(cfg["kl_floor"], cfg["kl0"] * 0.5 ** (age / cfg["kl_half_life"]))
 
 
 def games_played(root: Path) -> list[dict]:
@@ -186,10 +197,17 @@ def games_played(root: Path) -> list[dict]:
     return out
 
 
-def decide(new: dict, best: dict, margin: float) -> dict:
+def decide(new: dict, best: dict, margin: float, rule: str = "noninferior") -> dict:
     """Promotion on the search mode only (owner decision); 1-ply is compared and reported."""
     from stackkit_net.stage2 import gate as G
 
+    if rule == "survival":
+        s = G.promote_survival(new["search"], best["search"], margin) if "search" in new else {
+            "pass": False, "why": "not evaluated"}  # fmt: skip
+        d = {"modes": {"search": s}, "promote": bool(s["pass"]), "margin": margin, "rule": rule}
+        if "1ply" in new and "1ply" in best:
+            d["reported"] = {"1ply": G.promote_survival(new["1ply"], best["1ply"], margin)}
+        return d
     d = G.promote({m: new[m] for m in ("search",) if m in new}, {"search": best["search"]}, margin)
     if "1ply" in new and "1ply" in best:
         d["reported"] = G.promote({"1ply": new["1ply"]}, {"1ply": best["1ply"]}, margin)["modes"]
@@ -206,7 +224,7 @@ def actor(root: Path, k: int) -> None:
     from stackkit_net import engine
     from stackkit_net.nn import model as M
     from stackkit_net.nn.train import cap_gpu_memory
-    from stackkit_net.stage2.play import CELLS, Evaluator, game, game_arrays
+    from stackkit_net.stage2.play import Evaluator, game, game_arrays, start_cell
 
     cfg = load_config(root)
     cap_gpu_memory(cfg["gpu_gb"]["actor"])
@@ -231,7 +249,8 @@ def actor(root: Path, k: int) -> None:
             if s is not None:
                 ev.model = M.load(ckpt_path(root, s), "cuda")
                 log(root, f"actor-{k}", f"reloaded checkpoint {s}")
-            g = {"seed": nxt, "level": CELLS[nxt % 6][0], "timeline": CELLS[nxt % 6][1]}
+            lv, tl = start_cell(nxt, cfg.get("start_mix"))
+            g = {"seed": nxt, "level": lv, "timeline": tl}
             nxt += 1
             write_atomic(seed_file, str(nxt))
             issued[i] = (g, rel.step)
@@ -408,7 +427,7 @@ def evaluator(root: Path, own_process: bool = True) -> None:
     d0 = eval_dir(root, first)
     if not d0.exists():  # the start network's 150 already-played held-out games and oracle results
         d0.mkdir(parents=True)
-        for f in ("oracle.json", "games-1ply.jsonl", "games-search.jsonl"):
+        for f in cfg.get("init_eval_files", DEFAULTS["init_eval_files"]):
             shutil.copy(path(root, cfg["init_eval"]) / f, d0 / f)
 
     def run_eval(step):
@@ -420,7 +439,8 @@ def evaluator(root: Path, own_process: bool = True) -> None:
         args = ["--published", path(root, cfg["published"]),
                 "--extended", path(root, cfg["extended"]), "--sims", cfg["sims"], "--m", cfg["m"],
                 "--games", cfg["eval_games"], "--concurrency", cfg["eval_concurrency"],
-                "--workers", cfg["eval_workers"]]  # fmt: skip
+                "--workers", cfg["eval_workers"],
+                "--max-moves", cfg.get("eval_max_moves", 1000)]  # fmt: skip
         stage2(["eval", str(ckpt_path(root, step)), str(out), *map(str, args)])
         (out / "seconds.txt").write_text(str(round(time.monotonic() - t)))
         gb = torch.cuda.max_memory_reserved() / 2**30
@@ -441,7 +461,8 @@ def evaluator(root: Path, own_process: bool = True) -> None:
             time.sleep(20)
             continue
         out = run_eval(step)
-        dec = decide(load_eval(out), load_eval(eval_dir(root, best)), cfg["margin"])
+        dec = decide(load_eval(out), load_eval(eval_dir(root, best)), cfg["margin"],
+                     cfg.get("promotion", "noninferior"))  # fmt: skip
         dec |= {"step": step, "best_before": best, "time": now()}
         write_atomic(out / "decision.json", json.dumps(dec, indent=1))
         if dec["promote"]:
@@ -459,17 +480,36 @@ def eval_row(root: Path, step: int, dec: dict | None) -> dict:
         o, g = e["oracle"][mode]["extended"], e["games"][mode]
         row[mode] = {"regret": round(o["regret"], 3), "match": round(o["match"] * 100, 1),
                      "lines": round(g["mean_lines"], 1), "topouts": g["topout"]}  # fmt: skip
+        if "survival" in g:
+            row[mode] |= {"hazard29": rnd(g["survival"]["hazard"], 3),
+                          "capped": round(g["capped_share"] * 100, 1),
+                          "hazard29_by_tap": {k.split()[1]: rnd(v["survival"]["hazard"], 3)
+                                              for k, v in g.items()
+                                              if k.startswith("by_timeline")}}  # fmt: skip
     if dec is None:
         row["decision"] = "start (best)"
     else:
         s = dec["modes"]["search"]
         row["decision"] = "PROMOTED" if dec["promote"] else "rejected"
+        if dec.get("rule") == "survival":
+            h, r = s.get("hazard", {}), s.get("regret", {})
+            row["vs_best"] = {"best": dec["best_before"], "rule": "survival",
+                              "hazard_diff": rnd(h.get("diff"), 3),
+                              "hazard_ci": [rnd(x, 3) for x in h.get("ci") or []],
+                              "regret_ci_lo": rnd((r.get("ci") or [None])[0], 3),
+                              "regret_threshold": rnd(r.get("threshold"), 3),
+                              "lines_diff": rnd(s.get("games", {}).get("diff"), 1)}  # fmt: skip
+            return row
         row["vs_best"] = {"best": dec["best_before"],
                           "regret_ci_hi": round(s["regret"]["ci"][1], 3),
                           "regret_threshold": round(s["regret"]["threshold"], 3),
                           "lines_ci_lo": round(s["games"]["ci"][0], 1),
                           "lines_threshold": round(s["games"]["threshold"], 1)}  # fmt: skip
     return row
+
+
+def rnd(x, n):
+    return None if x is None else round(x, n)
 
 
 def record_eval(root: Path, step: int, dec: dict | None) -> None:
@@ -522,8 +562,9 @@ TICK_COLS = {"time": "time", "learner_step": "learner step", "steps_per_h": "ste
              "latest_ckpt": "latest ckpt", "best": "best"}  # fmt: skip
 EVAL_COLS = ["time", "ckpt step", "search regret", "search match %", "search lines/game",
              "search top-outs", "1-ply regret", "1-ply match %", "1-ply lines/game",
-             "1-ply top-outs", "vs best (search): regret CI hi < thr; lines CI lo > thr",
-             "decision", "eval h"]  # fmt: skip
+             "1-ply top-outs", "search hazard29 /100 lines", "search hazard29 by tap",
+             "search capped %", "1-ply hazard29", "vs best (search)", "decision",
+             "eval h"]  # fmt: skip
 
 
 def write_progress_md(root: Path) -> None:
@@ -547,11 +588,19 @@ def write_progress_md(root: Path) -> None:
             continue
         s, o, v = r["search"], r["1ply"], r.get("vs_best")
         vs = "-"
-        if v:
+        if v and v.get("rule") == "survival":
+            ci = v["hazard_ci"] or ["?", "?"]
+            vs = (f"vs {v['best']}: hazard {v['hazard_diff']} [{ci[0]}, {ci[1]}] hi < 0; "
+                  f"regret CI lo {v['regret_ci_lo']} < {v['regret_threshold']}; "
+                  f"lines {v['lines_diff']}")  # fmt: skip
+        elif v:
             vs = (f"vs {v['best']}: {v['regret_ci_hi']:+.3f} < {v['regret_threshold']:.3f}; "
                   f"{v['lines_ci_lo']:+.1f} > {v['lines_threshold']:.1f}")  # fmt: skip
         out.append(md_row([r["time"], r["step"], s["regret"], s["match"], s["lines"],
-                           s["topouts"], o["regret"], o["match"], o["lines"], o["topouts"], vs,
+                           s["topouts"], o["regret"], o["match"], o["lines"], o["topouts"],
+                           s.get("hazard29", "-"),
+                           " ".join(f"{k}:{x}" for k, x in s.get("hazard29_by_tap", {}).items())
+                           or "-", s.get("capped", "-"), o.get("hazard29", "-"), vs,
                            r["decision"], r["eval_h"]]))  # fmt: skip
     events = [r for r in rows if r["kind"] == "event"]
     if events:
@@ -583,7 +632,8 @@ def status(root: Path) -> str:
     for e in evals[-3:]:
         se, o = e["search"], e["1ply"]
         lines.append(f"eval step {e['step']}: search regret {se['regret']} match {se['match']} "
-                     f"lines {se['lines']} | 1-ply regret {o['regret']} lines {o['lines']} "
+                     f"lines {se['lines']} hazard29 {se.get('hazard29')} | "
+                     f"1-ply regret {o['regret']} lines {o['lines']} "
                      f"-> {e['decision']}")  # fmt: skip
     return "\n".join(lines)
 

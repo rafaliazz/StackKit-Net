@@ -14,6 +14,13 @@ Promotion: a new iteration replaces the best only if, in every play mode evaluat
 best (1-ply and search), it is non-inferior on the extended set's paired regret (95% interval
 of new - best below +10% of the best's mean regret) and on the held-out games (as above). A
 mode with no results for the new network counts as a failure.
+
+Survival promotion (pipeline v2, `promotion: "survival"`): games first, regret as a guard. The
+primary metric is the top-out hazard at level >= 29 per 100 lines: events = top-outs at level
+>= 29, exposure = lines played from the first level-29 position on (capped games censored,
+games that top out before level 29 not at risk). Promote when the paired seed-bootstrap 95%
+interval of (new - best) hazard lies entirely below 0 AND the regret interval's LOWER bound is
+below +10% of the best's mean regret (regret not significantly worse).
 """
 
 from __future__ import annotations
@@ -132,3 +139,50 @@ def describe_gate(g: dict) -> str:
         lines.append(f"WAIVED by explicit flag: {', '.join(g['waived'])}")
     lines.append(f"gate: {'MET' if g['pass'] else 'NOT MET'}")
     return "\n".join(lines)
+
+
+def survival(games: dict) -> dict:
+    """Level->=29 survival of seed -> game-end record (records with lines29 / moves29)."""
+    at = [g for g in games.values() if g.get("lines29") is not None]
+    ev = sum(g["reason"] == "topout" for g in at)
+    lines = sum(g["lines"] - g["lines29"] for g in at)
+    pieces = sum(g["moves"] - g["moves29"] for g in at)
+    return {"n": len(games), "at_risk": len(at), "topouts": ev, "lines": lines, "pieces": pieces,
+            "hazard": 100 * ev / lines if lines else None,
+            "hazard_pieces": 100 * ev / pieces if pieces else None}  # fmt: skip
+
+
+def _events(games: dict, seeds: list) -> tuple[np.ndarray, np.ndarray]:
+    ev, ex = [], []
+    for s in seeds:
+        g = games[s]
+        at = g.get("lines29") is not None
+        ev.append(at and g["reason"] == "topout")
+        ex.append(g["lines"] - g["lines29"] if at else 0)
+    return np.array(ev, float), np.array(ex, float)
+
+
+def hazard_diff(a: dict, b: dict, seed: int = stats.SEED) -> dict:
+    """(a - b) level->=29 hazard per 100 lines, paired by seed: percentile 95% bootstrap over
+    seeds (the same seed draws for both; resamples with no exposure are dropped)."""
+    seeds = sorted(set(a) & set(b))
+    (ea, xa), (eb, xb) = _events(a, seeds), _events(b, seeds)
+    idx = np.random.default_rng(seed).integers(0, len(seeds), (stats.RESAMPLES, len(seeds)))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        d = 100 * (ea[idx].sum(1) / xa[idx].sum(1) - eb[idx].sum(1) / xb[idx].sum(1))
+    d = d[np.isfinite(d)]
+    ha, hb = (100 * e.sum() / x.sum() if x.sum() else None for e, x in ((ea, xa), (eb, xb)))
+    ci = [float(v) for v in np.percentile(d, [2.5, 97.5])] if len(d) else None
+    return {"n": len(seeds), "a": ha, "b": hb,
+            "diff": ha - hb if ha is not None and hb is not None else None, "ci": ci}  # fmt: skip
+
+
+def promote_survival(new: dict, best: dict, margin=MARGIN) -> dict:
+    """new/best: {"extended": positions, "games": seed -> record} (search mode)."""
+    h = hazard_diff(new["games"], best["games"])
+    h["pass"] = h["ci"] is not None and h["ci"][1] < 0
+    r = regret_diff(new["extended"], best["extended"])
+    r["threshold"] = margin * r["b"]
+    r["pass"] = r["ci"][0] < r["threshold"]
+    g = lines_diff(new["games"], best["games"])
+    return {"hazard": h, "regret": r, "games": g, "pass": h["pass"] and r["pass"]}
