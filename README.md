@@ -108,3 +108,16 @@ positions, and writes a JSON report to `runs/bench/`. The published oracle ratin
 StackRabbit `677afdf`, not the pinned engine; every report says so. Equal-precision re-rating
 of under-sampled choices is not available yet (`--rerate` is a no-op): such choices are
 counted in `n_undersampled`.
+
+## Stage 2 (expert iteration with a Gumbel search)
+
+`python -m stackkit_net.stage2 {gate,init,selfplay,train,eval,promote,table}` (see its `--help`).
+`gate` checks the self-improvement entry gate on a `--set all` bench report plus paired games
+and exits 1 when it is not met (`--waive regret` is explicit and recorded). `init` turns a stage-1
+checkpoint into a stage-2 net: a reward head (lines cleared by a placement, scored in NES points)
+and a value head on h-rescaled discounted NES points. The search (`stage2/gumbel.py`) has decision,
+afterstate and chance nodes (StackRabbit's piece-transition table), backs up `r + gamma V`, and
+improves the policy with Gumbel top-m sampling, sequential halving and completed Q. Self-play
+games run through `student_game`, many at once, with one batched network call per search step.
+A new network replaces the best only if it is non-inferior, 1-ply and with search, on the
+extended set's paired regret and on the 150 held-out games (`stage2/gate.py`).

@@ -26,6 +26,25 @@ N_DT = len(DT_NAMES)
 N_FEAT = 7 + 3 + 3 + 5  # next piece, gravity class, level/lines/tap, lines cleared
 SHIFTS = torch.arange(7, -1, -1, dtype=torch.uint8)
 AUX = (DT_NAMES.index("holes"), DT_NAMES.index("max_height"))
+NES_POINTS = (0, 40, 100, 300, 1200)  # per clear of 0-4 lines, times (level + 1)
+EPS_H = 1e-3
+
+
+def h(x: torch.Tensor) -> torch.Tensor:
+    """MuZero's value rescaling h(x) = sign(x)(sqrt(|x| + 1) - 1) + eps x."""
+    return x.sign() * ((x.abs() + 1).sqrt() - 1) + EPS_H * x
+
+
+def h_inv(y: torch.Tensor) -> torch.Tensor:
+    """Inverse of h."""
+    t = ((1 + 4 * EPS_H * (y.abs() + 1 + EPS_H)).sqrt() - 1) / (2 * EPS_H)
+    return y.sign() * (t**2 - 1)
+
+
+def points(cleared: torch.Tensor, level: torch.Tensor) -> torch.Tensor:
+    """The game's own score for a clear, in thousands of NES points (stage-2 reward)."""
+    table = torch.tensor(NES_POINTS, device=cleared.device, dtype=torch.float32)
+    return table[cleared] * (level.float() + 1) / 1000
 
 
 def unpack_boards(bits: torch.Tensor) -> torch.Tensor:
@@ -82,16 +101,19 @@ class Net(nn.Module):
         dt_mean=None,
         dt_std=None,
         depth0: str = "",
+        value_h: bool = False,
+        reward: bool = False,
     ):
         super().__init__()
         self.config = dict(
             channels=channels, blocks=blocks, hidden=hidden, bins=bins, vmin=vmin, vmax=vmax,
-            value=value, use_dt=use_dt, aux=aux, depth0=depth0,
+            value=value, use_dt=use_dt, aux=aux, depth0=depth0, value_h=value_h, reward=reward,
         )  # fmt: skip
         if depth0 not in ("", "input", "residual"):
             raise ValueError(f"depth0 must be '', 'input' or 'residual': {depth0!r}")
         self.depth0 = depth0
         self.use_dt, self.value_kind, self.vmin, self.vmax = use_dt, value, vmin, vmax
+        self.value_h = value_h  # stage 2: bins over h(discounted return), not ratings
         rows = torch.linspace(0, 1, 20)[:, None].expand(20, 10)  # absolute height plane
         self.register_buffer("planes", torch.stack([torch.ones(20, 10), rows])[None])
         self.register_buffer("dt_mean", torch.as_tensor(dt_mean or [0.0] * N_DT).float())
@@ -108,6 +130,8 @@ class Net(nn.Module):
         self.policy = nn.Linear(hidden, 1)
         self.value = nn.Linear(hidden, bins if value == "hlgauss" else 1)
         self.aux = nn.Linear(hidden, len(AUX)) if aux else None
+        # stage 2: lines cleared by the placement (0-4), whose NES points are the reward
+        self.reward = nn.Linear(hidden, len(NES_POINTS)) if reward else None
         # residual: logit = d0_scale * depth-0 rating gap + network correction; starts at 1/tau
         self.d0_scale = nn.Parameter(torch.tensor(1 / 4.9)) if depth0 == "residual" else None
 
@@ -124,21 +148,30 @@ class Net(nn.Module):
 
     def heads(self, pooled, feats, dt, d0=None):
         """forward() from pooled board features (reused across next-piece variants)."""
-        h = [pooled, feats]
-        if self.use_dt:
-            h.append((dt.float() - self.dt_mean) / self.dt_std)
-        if self.depth0:
-            h.append((d0.float().clamp(min=-100) / 20)[:, None])
-        h = self.mlp(torch.cat(h, 1))
+        h = self.hidden(pooled, feats, dt, d0)
         logits = self.policy(h)[:, 0]
         if self.d0_scale is not None:
             logits = logits + self.d0_scale * d0.float().clamp(min=-1000)
         return logits, self.value(h), self.aux(h) if self.aux else None
 
+    def hidden(self, pooled, feats, dt, d0=None):
+        h = [pooled, feats]
+        if self.use_dt:
+            h.append((dt.float() - self.dt_mean) / self.dt_std)
+        if self.depth0:
+            h.append((d0.float().clamp(min=-100) / 20)[:, None])
+        return self.mlp(torch.cat(h, 1))
+
+    def outputs(self, pooled, feats, dt):
+        """Stage 2 (no depth-0 input): (policy logits, value output, reward logits [M, 5])."""
+        h = self.hidden(pooled, feats, dt)
+        return self.policy(h)[:, 0], self.value(h), self.reward(h)
+
     def expected_value(self, out: torch.Tensor) -> torch.Tensor:
         """Value output -> rating-scale value [M]."""
         if self.value_kind == "hlgauss":
-            return out.float().softmax(1) @ self.centers
+            v = out.float().softmax(1) @ self.centers
+            return h_inv(v) if self.value_h else v
         half = (self.vmax - self.vmin) / 2
         return out.float()[:, 0] * half + self.vmin + half
 
