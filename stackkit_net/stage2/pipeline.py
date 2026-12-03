@@ -38,6 +38,7 @@ import ctypes
 import json
 import os
 import shutil
+import statistics
 import subprocess
 import sys
 import threading
@@ -45,8 +46,6 @@ import time
 import traceback
 from pathlib import Path
 from types import SimpleNamespace
-
-import numpy as np
 
 REPO = Path(__file__).resolve().parents[2]
 DEFAULTS = {
@@ -84,7 +83,7 @@ DEFAULTS = {
     "margin": 0.1,
     "gpu_gb": {"actor": 0.6, "learner": 1.8, "evaluator": 0.7},
     "eval_mode": "thread",  # or "process" (a third CUDA process: needs ~4 GB more host commit)
-    "min_commit_gb": 3.5,
+    "min_commit_gb": 3.2,
 }
 GAMMA = 0.995
 BELOW_NORMAL = 0x00004000
@@ -201,6 +200,7 @@ def decide(new: dict, best: dict, margin: float) -> dict:
 
 
 def actor(root: Path, k: int) -> None:
+    import numpy as np
     import torch
 
     from stackkit_net import engine
@@ -272,6 +272,7 @@ def actor(root: Path, k: int) -> None:
 
 
 def learner(root: Path) -> None:
+    import numpy as np
     import torch
 
     from stackkit_net.data.pack import load as load_packed
@@ -503,7 +504,7 @@ def tick(root: Path) -> dict:
             "steps_per_h": per_hour(hour),
             "games": len(games), "positions": sum(g["moves"] for g in games),
             "games_last_h": sum(g["t"] > t - 3600 for g in games),
-            "lines_selfplay_last_100": round(float(np.mean([g["lines"] for g in games[-100:]])), 1)
+            "lines_selfplay_last_100": round(statistics.mean(g["lines"] for g in games[-100:]), 1)
             if games else None,
             "kl_weight": last.get("kl_weight"), "kl_search": last.get("kl_search"),
             "value_loss": last.get("value"), "kl_teacher": last.get("kl_teacher"),
@@ -616,6 +617,7 @@ def run(root: Path, sets: list[str]) -> None:
         shutil.copy(path(root, cfg["init"]), ckpt_path(root, 0))
     (root / "supervisor.pid").write_text(str(os.getpid()))
     env = dict(os.environ, PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True", PYTHONUNBUFFERED="1")
+    env["OPENBLAS_NUM_THREADS"] = "1"  # each BLAS thread commits its own buffer; no BLAS work here
     env["STACKKIT_ENGINE_DIR"] = str(path(root, cfg["engine_dir"]))
     me = [sys.executable, "-m", "stackkit_net.stage2.pipeline"]
     specs = {f"actor-{k}": [*me, "actor", str(root), "--id", str(k)] for k in range(cfg["actors"])}
