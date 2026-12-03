@@ -3,8 +3,10 @@ N positions, with the engine's legal-move enumeration timed separately.
 
 Policy time = featurizing the engine's placements + the network forward + choosing the argmax.
 For models with a depth-0 input, the depth-0 lookup (an engine call) is timed separately too.
+--search K times the search-wrapper mode (nn/search.py) instead, labelled "search-kK"; its
+policy time includes the engine enumerations of the next piece for the K kept placements.
 
-Usage: python -m stackkit_net.nn.latency CHECKPOINT DATASET [--n 1000] [--threads 1]
+Usage: python -m stackkit_net.nn.latency CHECKPOINT DATASET [--n 1000] [--threads 1] [--search K]
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ import torch
 
 from stackkit_net.data.generate import read_records
 from stackkit_net.nn.model import Agent
+from stackkit_net.nn.search import Search
 
 
 def positions(dataset: Path, n: int):
@@ -43,9 +46,10 @@ def main(argv=None) -> None:
     ap.add_argument("dataset", type=Path)
     ap.add_argument("--n", type=int, default=1000)
     ap.add_argument("--threads", type=int, default=1)
+    ap.add_argument("--search", type=int, default=0, help="search-wrapper mode with this k")
     a = ap.parse_args(argv)
     torch.set_num_threads(a.threads)
-    agent = Agent(a.checkpoint, "cpu")
+    agent = Search(a.checkpoint, a.search) if a.search else Agent(a.checkpoint, "cpu")
     pos = positions(a.dataset, a.n)
     for p in pos[:20]:  # warm-up
         agent.evaluate(p, agent.placements(p))
@@ -76,6 +80,7 @@ def main(argv=None) -> None:
     print(
         json.dumps(
             {
+                "mode": f"search-k{a.search}" if a.search else "policy",
                 "positions": len(pos),
                 "threads": a.threads,
                 "mean_candidates": round(float(np.mean(ncand)), 1),

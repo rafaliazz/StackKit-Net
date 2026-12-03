@@ -114,9 +114,17 @@ class Net(nn.Module):
     def forward(self, boards, feats, dt, d0=None):
         """-> (policy logits [M], value output [M, bins] or [M, 1], aux [M, 2] or None).
         d0: [M] depth-0 rating minus the position's best depth-0 rating (<= 0)."""
+        return self.heads(self.pooled(boards), feats, dt, d0)
+
+    def pooled(self, boards):
+        """Board trunk -> global average and max pooled features [M, 2 * channels]."""
         x = torch.cat([boards, self.planes.expand(len(boards), -1, -1, -1)], 1)
         x = self.trunk(self.stem(x))
-        h = [x.mean((2, 3)), x.amax((2, 3)), feats]  # global average and max pooling
+        return torch.cat([x.mean((2, 3)), x.amax((2, 3))], 1)
+
+    def heads(self, pooled, feats, dt, d0=None):
+        """forward() from pooled board features (reused across next-piece variants)."""
+        h = [pooled, feats]
         if self.use_dt:
             h.append((dt.float() - self.dt_mean) / self.dt_std)
         if self.depth0:
