@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import time
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -254,7 +255,27 @@ def parse(argv=None):
     ap.add_argument(
         "--gpu-mem-gb", type=float, default=3.5, help="cap on the CUDA cache; see cap_gpu_memory"
     )
+    ap.add_argument(
+        "--resume",
+        action="store_true",
+        help="continue RUN from its model.pt after the epoch it saved (weights, LR schedule and "
+        "best val carried over; the optimizer state restarts)",
+    )
     return ap.parse_args(argv)
+
+
+def resume_state(net, opt, sched, run: Path, batches_per_epoch: int) -> tuple[int, float, int]:
+    """Load RUN/model.pt into `net`, fast-forward the LR schedule past its epochs, and return
+    (next epoch, best val, best epoch) from RUN/best.pt. The optimizer moments restart."""
+    last = torch.load(run / "model.pt", map_location="cpu", weights_only=True)
+    net.load_state_dict(last["state"])
+    with warnings.catch_warnings():  # stepping the scheduler without opt.step() is intended
+        warnings.simplefilter("ignore")
+        for _ in range(last["epoch"] * batches_per_epoch):
+            sched.step()
+    b = torch.load(run / "best.pt", map_location="cpu", weights_only=True)
+    m = b["metrics"]
+    return last["epoch"] + 1, m.get("val_policy", m["val_kl"]), b["epoch"]
 
 
 def main(argv=None) -> None:
@@ -294,7 +315,7 @@ def main(argv=None) -> None:
         },
     }
     print(json.dumps(header), flush=True)
-    log = open(a.run / "log.jsonl", "w")
+    log = open(a.run / "log.jsonl", "a" if a.resume else "w")
     log.write(json.dumps(header) + "\n")
 
     t0 = time.monotonic()
@@ -317,8 +338,10 @@ def main(argv=None) -> None:
     steps = a.epochs * -(-epoch_size // a.batch)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, steps)
     gen = torch.Generator(a.device).manual_seed(a.seed)
-    best, best_epoch = float("inf"), 0
-    for epoch in range(1, a.epochs + 1):
+    best, best_epoch, start = float("inf"), 0, 1
+    if a.resume:
+        start, best, best_epoch = resume_state(net, opt, sched, a.run, -(-epoch_size // a.batch))
+    for epoch in range(start, a.epochs + 1):
         if a.device == "cuda":
             torch.cuda.reset_peak_memory_stats()
         t = time.monotonic()

@@ -272,3 +272,22 @@ def test_agent_scores_only_legal_placements_deterministically(tmp_path, depth0):
             assert np.isfinite(agent.value(p))
     finally:
         agent.close()
+
+
+def test_resume_state_continues_after_the_saved_epoch(tmp_path):
+    net = M.Net(channels=8, blocks=1, bins=16)
+    M.save(net, tmp_path / "model.pt", epoch=2, metrics={"val_kl": 0.5})
+    M.save(net, tmp_path / "best.pt", epoch=1, metrics={"val_kl": 0.4})
+    fresh = M.Net(channels=8, blocks=1, bins=16)
+    opt = torch.optim.AdamW(fresh.parameters(), lr=1e-2)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, 4 * 5)  # 4 epochs x 5 batches
+    ref = torch.optim.lr_scheduler.CosineAnnealingLR(
+        torch.optim.AdamW(M.Net(channels=8, blocks=1, bins=16).parameters(), lr=1e-2), 20
+    )
+    for _ in range(10):  # where an uninterrupted run would be after 2 epochs
+        ref.step()
+    start, best, best_epoch = train.resume_state(fresh, opt, sched, tmp_path, 5)
+    assert (start, best, best_epoch) == (3, 0.4, 1)
+    assert sched.last_epoch == 10 and sched.get_last_lr() == ref.get_last_lr()
+    for p, q in zip(net.state_dict().values(), fresh.state_dict().values(), strict=True):
+        assert torch.equal(p, q)
