@@ -62,7 +62,8 @@ def max_height(a: np.ndarray) -> np.ndarray:
 def dt_features(after: np.ndarray, piece: np.ndarray, y: np.ndarray, before: np.ndarray):
     """Dellacherie-Thiery features (DT_NAMES order) for n placements on one input board.
 
-    after: [n, 20] rows after clear; piece: [n, 4] piece rows from y; y: [n]; before: [20] rows.
+    after: [n, 20] rows after clear; piece: [n, 4] piece rows from y; y: [n]; before: [20] rows,
+    or [n, 20] for one input board per placement.
     """
     a = cells(after).astype(bool)
     n = len(a)
@@ -70,7 +71,8 @@ def dt_features(after: np.ndarray, piece: np.ndarray, y: np.ndarray, before: np.
     inside = (rows >= 0) & (rows < 20)
     pcnt = np.where(inside, cells(piece).sum(axis=2), 0)  # piece cells per piece row
     landing = 20 - (pcnt * rows).sum(axis=1) / np.maximum(pcnt.sum(axis=1), 1)
-    full = inside & ((before[np.clip(rows, 0, 19)] | piece) == 1023)
+    before = np.broadcast_to(before, (n, 20))
+    full = inside & ((np.take_along_axis(before, np.clip(rows, 0, 19), 1) | piece) == 1023)
     eroded = full.sum(axis=1) * (pcnt * full).sum(axis=1)
     wall = np.ones((n, 20, 1), dtype=bool)
     row_tr = (np.diff(np.concatenate([wall, a, wall], axis=2), axis=2) != 0).sum(axis=(1, 2))

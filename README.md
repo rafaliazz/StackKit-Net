@@ -136,3 +136,17 @@ when it is non-inferior to the best **with search** (1-ply is reported, not deci
 `ROOT/progress.md` and `progress.jsonl` record throughput and every evaluation;
 `python -m stackkit_net.stage2.pipeline status ROOT` prints the current state.
 Stop: create `ROOT/STOP`. Resume (also after a reboot): the same `start` command.
+
+## StackRabbit + network hybrid
+
+`stackkit_net.hybrid.Hybrid(checkpoint, leaf_mix=1.0)` is live StackRabbit (400 × 6, breadth 12)
+with one change: the final board of each normal playout is scored by the network's stage-1 value
+head (on StackRabbit's rating scale) instead of StackRabbit's fast eval. The search runs in
+`engine_drivers/hybrid_lookup.cpp` against the unmodified engine and emits the leaves; Python
+scores all leaves of a move in one batch and redoes StackRabbit's aggregation in float32. Moves
+inside a playout, deaths, killscreen early evaluations and unplayed pairs are StackRabbit's own.
+Leaf score = `leaf_mix` × V + (1 − `leaf_mix`) × fast eval; with `leaf_mix=0` the ratings equal
+`label_batch`'s exactly (`tests/test_hybrid.py`, golden test). The object is a benchmark agent
+(callable) and a game agent (`evaluate`), and `stats` holds the cost split (C++ search, pipe and
+parse, network). A CPU network is too slow for games (about 3 s per move for 4,800 leaves);
+use CUDA.
