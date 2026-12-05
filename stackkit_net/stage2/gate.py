@@ -177,10 +177,13 @@ def hazard_diff(a: dict, b: dict, seed: int = stats.SEED) -> dict:
             "diff": ha - hb if ha is not None and hb is not None else None, "ci": ci}  # fmt: skip
 
 
-def promote_survival(new: dict, best: dict, margin=MARGIN) -> dict:
-    """new/best: {"extended": positions, "games": seed -> record} (search mode)."""
+def promote_survival(new: dict, best: dict, margin=MARGIN, hazard_margin=0.0) -> dict:
+    """new/best: {"extended": positions, "games": seed -> record} (search mode).
+    hazard_margin > 0 turns the hazard test into non-inferiority: the interval's upper bound must
+    lie below hazard_margin x the best's hazard instead of below 0."""
     h = hazard_diff(new["games"], best["games"])
-    h["pass"] = h["ci"] is not None and h["ci"][1] < 0
+    h["threshold"] = hazard_margin * (h["b"] or 0.0)
+    h["pass"] = h["ci"] is not None and h["ci"][1] < h["threshold"]
     r = regret_diff(new["extended"], best["extended"])
     r["threshold"] = margin * r["b"]
     r["pass"] = r["ci"][0] < r["threshold"]

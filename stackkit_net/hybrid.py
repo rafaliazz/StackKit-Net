@@ -16,6 +16,8 @@ nn.train.Data.batch). leaf_mix = 0 is live StackRabbit exactly (same ratings as 
 rounded to 0.01 the same way).
 
 Hybrid(...) is an agent for the oracle benchmark (callable) and for student games (evaluate()).
+After each search, `last` holds (record, leaf scores, ratings) for callers that learn from it
+(stackkit_net.hybrid_improve).
 """
 
 from __future__ import annotations
@@ -84,6 +86,11 @@ def aggregate(rec: dict, leaf: np.ndarray) -> dict[str, float]:
     return {key: float(f"{float(ratings[key]):.2f}") for key in rec["order"]}  # as %.2f
 
 
+def played_keys(rec: dict) -> set[str]:
+    """First placements with at least one played-out pair (the others carry only deathCoef)."""
+    return {key for key, _, played in rec["pairs"] if played}
+
+
 class Hybrid:
     """StackRabbit's live search (400 x 6, breadth 12 by default) with network leaves."""
 
@@ -92,6 +99,7 @@ class Hybrid:
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.net = M.load(checkpoint, self.device) if leaf_mix and checkpoint else None
         self.leaf_mix, self.params = leaf_mix, (playouts, length, breadth)
+        self.last = None  # (record, leaf scores, ratings) of the latest search
         self.lookup = HybridLookup().__enter__()
         self.stats = dict.fromkeys(
             ("moves", "leaves", "search_s", "lookup_s", "net_s", "total_s"), 0
@@ -125,7 +133,9 @@ class Hybrid:
         rec = self.lookup(encode_request(p["board"], p["level"], p["lines"], p["cur_piece"],
                                          p["next_piece"], p["timeline"], *self.params))  # fmt: skip
         t1 = time.perf_counter()
-        ratings = aggregate(rec, self.leaf_values(rec, len(p["timeline"])))
+        leaf = self.leaf_values(rec, len(p["timeline"]))
+        ratings = aggregate(rec, leaf)
+        self.last = rec, leaf, ratings
         t2 = time.perf_counter()
         st = self.stats
         st["moves"] += 1
