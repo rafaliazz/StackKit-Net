@@ -10,6 +10,7 @@ a pool of afterstates processes enumerates the search's deeper placements in par
 from __future__ import annotations
 
 import json
+import random
 import subprocess
 import time
 from pathlib import Path
@@ -23,10 +24,21 @@ from stackkit_net.nn import model as M
 from stackkit_net.stage2.gumbel import Expansion, Request, drive, search
 
 CELLS = [(18, "X....."), (18, "X..."), (19, "X....."), (19, "X..."), (29, "X....."), (29, "X...")]
-# The 150 held-out game seeds of runs/scratch/select_test.py (k = 25..49 of the 2,050,000 range).
+# Held-out game seeds: the first 150 are runs/scratch/select_test.py's (k = 25..49 of the
+# 2,050,000 range); k = 50..74 (2,050,300-2,050,449, unused by any data or eval) extend it to 300.
 HELD_OUT = [{"seed": 2_050_000 + k * 6 + c, "level": lv, "timeline": tl}
-            for k in range(25, 50) for c, (lv, tl) in enumerate(CELLS)]  # fmt: skip
+            for k in range(25, 75) for c, (lv, tl) in enumerate(CELLS)]  # fmt: skip
 CHUNK = 8192  # boards per trunk pass
+SURVIVAL_LEVEL = 29  # NES speed is constant from here: survival is a per-piece risk
+
+
+def start_cell(seed: int, mix: dict | None) -> tuple[int, str]:
+    """A self-play game's (start level, timeline): the CELLS cycle by seed without `mix`, else a
+    draw seeded by the game seed from `mix` = {"level/timeline": weight} (normalised)."""
+    if not mix:
+        return CELLS[seed % 6]
+    lv, tl = random.Random(seed).choices(list(mix), list(mix.values()))[0].split("/")
+    return int(lv), tl
 
 
 class Evaluator:
@@ -146,16 +158,25 @@ def nstep_targets(rewards, after_values, gamma: float, n: int, terminal: bool, t
 
 def game(exe: Path, g: dict, cfg: dict, record: bool):
     """One seeded game through student_game, every move chosen by the search. Generator for
-    drive(); returns (game-end record, position records or None)."""
+    drive(); returns (game-end record, position records or None). The record adds lines29 /
+    moves29, the lines and moves when level SURVIVAL_LEVEL was first reached (None if never).
+    cfg["level_cap"] (optional) ends the game, reason "levelcap", when that level is reached."""
     rng = np.random.default_rng(g["seed"]) if cfg["noise"] else None
     tl = g["timeline"]
     cmd = [str(exe), str(g["seed"]), str(g["level"]), tl, str(cfg["max_moves"])]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     pos, r, stats = [], {}, {"sims": 0, "q_gap": 0.0, "changed": 0}
+    at29, cap = None, cfg.get("level_cap")
     try:
         for line in proc.stdout:
             r = json.loads(line)
             if r.get("gameEnd") or "error" in r:
+                break
+            if at29 is None and r["level"] >= SURVIVAL_LEVEL:
+                at29 = (r["lines"], r["move"])
+            if cap and r["level"] >= cap:
+                r = {"gameEnd": True, "seed": g["seed"], "moves": r["move"], "lines": r["lines"],
+                     "level": r["level"], "reason": "levelcap"}  # fmt: skip
                 break
             req = Request(r["board"], r["level"], r["lines"], r["curPiece"], tl,
                           (r["nextPiece"],), r["c"])  # fmt: skip
@@ -176,10 +197,15 @@ def game(exe: Path, g: dict, cfg: dict, record: bool):
     finally:
         proc.stdin.close()
         code = proc.wait()
+    if r.get("reason") == "levelcap":
+        code = 0  # closed stdin mid-game: the driver exits 3
     if "error" in r or not r.get("gameEnd") or code:
         raise engine.EngineError(f"student_game {g['seed']}: exit {code}, last line {r}")
     moves = max(r["moves"], 1)
+    if at29 is None and r["level"] >= SURVIVAL_LEVEL:  # reached on the last move
+        at29 = (r["lines"], r["moves"])
     end = r | {"startLevel": g["level"], "timeline": tl, "mode": cfg["mode"],
+               "lines29": at29 and at29[0], "moves29": at29 and at29[1],
                "sims_per_move": round(stats["sims"] / moves, 2),
                "changed_vs_policy": round(stats["changed"] / moves, 4)}  # fmt: skip
     return end, pos if record else None
