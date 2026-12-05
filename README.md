@@ -121,3 +121,18 @@ improves the policy with Gumbel top-m sampling, sequential halving and completed
 games run through `student_game`, many at once, with one batched network call per search step.
 A new network replaces the best only if it is non-inferior, 1-ply and with search, on the
 extended set's paired regret and on the 150 held-out games (`stage2/gate.py`).
+
+### Asynchronous pipeline (actors, learner, evaluator)
+
+`python -m stackkit_net.stage2.pipeline start runs/stage2-async` starts a detached supervisor
+(WMI `Win32_Process.Create`, so it survives the shell) that runs self-play actors, one
+continuous learner and a background evaluator, all on one GPU with capped CUDA memory. The
+configuration is `ROOT/config.json` (created from `DEFAULTS` on the first start; `--set key=json`
+changes a value). Actors reload the newest learner checkpoint before every new game and write
+games to `ROOT/replay`; the learner trains on the newest `window_games` games plus the decaying
+Kickstarting term and saves `ROOT/ckpt/step-N.pt` every `ckpt_every` steps; the evaluator
+evaluates the newest checkpoint on the oracle sets and 300 held-out seeds and promotes it only
+when it is non-inferior to the best **with search** (1-ply is reported, not decisive).
+`ROOT/progress.md` and `progress.jsonl` record throughput and every evaluation;
+`python -m stackkit_net.stage2.pipeline status ROOT` prints the current state.
+Stop: create `ROOT/STOP`. Resume (also after a reboot): the same `start` command.

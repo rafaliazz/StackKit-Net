@@ -243,3 +243,28 @@ def test_search_agent_picks_legal_placements_and_selfplay_records(tmp_path):
     moves = sum(json.loads(x)["moves"] for x in open(tmp_path / "g.jsonl"))
     assert len(d["ncand"]) == moves and len(d["bits"]) == d["ncand"].sum()
     assert np.all(d["chosen"] < d["ncand"])
+
+
+@pytest.mark.engine
+def test_level_cap_ends_the_game_and_level29_entry_is_recorded(tmp_path):
+    from stackkit_net.stage2.play import play_games
+    from stackkit_net.stage2.train import init_stage2
+
+    torch.manual_seed(0)
+    M.save(M.Net(channels=8, blocks=1, bins=16), tmp_path / "s1.pt")
+    init_stage2(tmp_path / "s1.pt", tmp_path / "net.pt", -1.0, 30.0)
+    cfg = {"sims": 0, "m": 3, "gamma": 0.995, "noise": False, "max_moves": 20, "mode": "t",
+           "nstep": 0, "no_bootstrap": False}  # fmt: skip
+    games = [{"seed": 7_999_100, "level": 29, "timeline": "X..."},
+             {"seed": 7_999_101, "level": 18, "timeline": "X..."}]  # fmt: skip
+    for cap in (None, 29):
+        out = tmp_path / f"g{cap}.jsonl"
+        play_games(tmp_path / "net.pt", games, out, cfg | {"level_cap": cap}, None,
+                   concurrency=2, workers=2, device="cpu")  # fmt: skip
+        g = G.games(out)
+        assert g[7_999_100]["lines29"] == 0 and g[7_999_100]["moves29"] == 0
+        assert g[7_999_101]["lines29"] is None and g[7_999_101]["reason"] != "levelcap"
+        if cap:  # stopped at its first position, at level 29
+            assert g[7_999_100]["reason"] == "levelcap" and g[7_999_100]["moves"] == 0
+        else:
+            assert g[7_999_100]["reason"] in ("topout", "cap") and g[7_999_100]["moves"] > 0

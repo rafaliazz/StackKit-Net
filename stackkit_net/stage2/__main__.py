@@ -58,7 +58,8 @@ def cmd_init(a) -> int:
 def play_cfg(a, sims: int, mode: str) -> dict:
     return {"sims": sims, "m": a.m, "gamma": GAMMA, "noise": getattr(a, "noise", False),
             "max_moves": a.max_moves, "mode": mode, "nstep": getattr(a, "nstep", 0),
-            "no_bootstrap": getattr(a, "no_bootstrap", False)}  # fmt: skip
+            "no_bootstrap": getattr(a, "no_bootstrap", False),
+            "level_cap": getattr(a, "level_cap", None)}  # fmt: skip
 
 
 def cmd_selfplay(a) -> int:
@@ -109,8 +110,8 @@ def cmd_eval(a) -> int:
         cfg = play_cfg(a, modes[mode], f"{mode}-n{modes[mode]}" if modes[mode] else "1ply")
         held = HELD_OUT[: a.games]
         speed[mode] = play_games(a.net, held, out, cfg, None, a.concurrency, a.workers)
-        if len(G.games(out)) != len(held):
-            raise SystemExit(f"{out}: expected {len(held)} games")
+        if not {g["seed"] for g in held} <= set(G.games(out)):
+            raise SystemExit(f"{out}: some of the {len(held)} held-out games are missing")
     summary = {"net": str(a.net), "modes": modes, "game_speed": speed, "oracle": {},
                "games": {}, "vs_baselines": {}}  # fmt: skip
     base = json.loads(a.baseline_report.read_text()) if a.baseline_report else None
@@ -130,7 +131,16 @@ def cmd_eval(a) -> int:
         summary["games"][mode] = {
             "mean_lines": sum(g["lines"] for g in gm.values()) / len(gm),
             "topout": sum(g["reason"] == "topout" for g in gm.values()),
+            "capped_share": sum(g["reason"] != "topout" for g in gm.values()) / len(gm),
+            "survival": G.survival(gm),
         }
+        for tl in sorted({g["timeline"] for g in gm.values()}):
+            sub = {s: g for s, g in gm.items() if g["timeline"] == tl}
+            summary["games"][mode][f"by_timeline {tl}"] = {
+                "mean_lines": sum(g["lines"] for g in sub.values()) / len(sub),
+                "capped_share": sum(g["reason"] != "topout" for g in sub.values()) / len(sub),
+                "survival": G.survival(sub),
+            }
         for name, path in a.baseline_games:
             summary["games"][mode][f"vs {name}"] = G.lines_diff(gm, G.games(Path(path)))
     (a.out / "eval.json").write_text(json.dumps(summary, indent=1))
@@ -225,6 +235,8 @@ def main(argv=None) -> int:
     def play_args(p):
         p.add_argument("--m", type=int, default=3, help="root candidates (Gumbel top-m)")
         p.add_argument("--max-moves", type=int, default=1000)
+        p.add_argument("--level-cap", type=int, help="end a game when this level is reached "
+                       "(49: the community-standard format)")  # fmt: skip
         p.add_argument("--concurrency", type=int, default=64)
         p.add_argument("--workers", type=int, default=12, help="afterstates processes")
 
