@@ -130,16 +130,34 @@ static bool loadWeights(const char *path) {
   return readFloats(f, WO, H2 ? H2 : H) && (f >> BO);
 }
 
-static void addRow(float *__restrict h, int input) {
-  const float *row = &N1[(size_t)input * H];
-  for (int j = 0; j < H; j++)
+// Accumulator row updates, also compiled for AVX2 (8 floats per instruction) and picked at
+// runtime; same arithmetic (no FMA), so results match the SSE2 build.
+static void addRowSse(float *__restrict h, const float *__restrict row, int n) {
+  for (int j = 0; j < n; j++)
     h[j] += row[j];
 }
-
-static void subRow(float *__restrict h, int input) {
-  const float *row = &N1[(size_t)input * H];
-  for (int j = 0; j < H; j++)
+__attribute__((target("avx2"))) static void addRowAvx(float *__restrict h,
+                                                      const float *__restrict row, int n) {
+  for (int j = 0; j < n; j++)
+    h[j] += row[j];
+}
+static void subRowSse(float *__restrict h, const float *__restrict row, int n) {
+  for (int j = 0; j < n; j++)
     h[j] -= row[j];
+}
+__attribute__((target("avx2"))) static void subRowAvx(float *__restrict h,
+                                                      const float *__restrict row, int n) {
+  for (int j = 0; j < n; j++)
+    h[j] -= row[j];
+}
+static const bool AVX2 = __builtin_cpu_supports("avx2");
+
+static void addRow(float *h, int input) {
+  (AVX2 ? addRowAvx : addRowSse)(h, &N1[(size_t)input * H], H);
+}
+
+static void subRow(float *h, int input) {
+  (AVX2 ? subRowAvx : subRowSse)(h, &N1[(size_t)input * H], H);
 }
 
 static void addCells(float *h, int r, unsigned x) { // the filled cells of row r
@@ -182,6 +200,19 @@ static void nnueBase(const unsigned board[20], int band, int next, float *h) {
   }
 }
 
+static void axpySse(float *__restrict z, float a, const float *__restrict w, int n) {
+  for (int k = 0; k < n; k++)
+    z[k] += a * w[k];
+}
+__attribute__((target("avx2"))) static void axpyAvx(float *__restrict z, float a,
+                                                    const float *__restrict w, int n) {
+  for (int k = 0; k < n; k++)
+    z[k] += a * w[k];
+}
+static void axpy(float *z, float a, const float *w, int n) {
+  (AVX2 ? axpyAvx : axpySse)(z, a, w, n);
+}
+
 static float nnueOut(const float *h, float *z) {
   float s = BO;
   if (!H2) {
@@ -194,9 +225,7 @@ static float nnueOut(const float *h, float *z) {
   for (int i = 0; i < H; i++) {
     if (h[i] <= 0)
       continue;
-    const float a = h[i], *w = &W2T[(size_t)i * H2];
-    for (int k = 0; k < H2; k++)
-      z[k] += a * w[k];
+    axpy(z, h[i], &W2T[(size_t)i * H2], H2);
   }
   for (int k = 0; k < H2; k++)
     s += (z[k] > 0 ? z[k] : 0) * WO[k];
