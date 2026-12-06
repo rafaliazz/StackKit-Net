@@ -169,7 +169,12 @@ against the unmodified engine).
   `python -m stackkit_net.own_search train-rollout OUT.txt --packed DIR ...`). Rollout (B)
   (`--kind nnue`) has no hand-picked features: a tiny network, 200 afterstate cells plus lines
   cleared and band, then 64 ReLU units, then a score; its first layer is updated incrementally. It is trained the same way, and the
-  driver reads either kind from the weights file's header.
+  driver reads either kind from the weights file's header. Version 2 (`own-rollout nnue 2`) adds
+  per-column heights and hole counts (input descriptions the owner approved; weights stay
+  learned) and the next piece, a wide incrementally updated accumulator and an optional middle
+  layer. `python -m stackkit_net.rollout train/table` trains on all teacher data, streamed one
+  chunk at a time, distilling the big networks' policy (`--ens`), and compares rollouts on one
+  validation set.
 - **Leaves:** the value head, batched, as in the hybrid. No fast-eval mix.
 
 Two things still come from StackRabbit:

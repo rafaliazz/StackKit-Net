@@ -26,6 +26,10 @@
 // Rollout (B), nnue: b2 + w2 . relu(b1 + W1 [200 afterstate cells, lines cleared one-hot, band
 // one-hot]). Weights file: "own-rollout nnue 1", hidden size H, then 208 rows of H (W1), b1, w2,
 // b2 (stackkit_net.own_search.export_nnue).
+// Rollout (B) v2, nnue: sparse inputs (cells, column heights and holes one-hot, cleared, band,
+// next piece of the sequence) -> accumulator H -> H2 -> 1; header "own-rollout nnue 2", then
+// "H H2 505" and the weights (export_nnue2). Accumulators are updated incrementally per
+// placement without a line clear.
 //
 // A playout runs its full length (leaf) or until a piece has no legal placement (StackRabbit's
 // deathCoef of the root mode). Rewards are getLineClearFactor with the root weights, as in the
@@ -59,14 +63,21 @@
 #include <sstream>
 #include <string>
 
+#pragma GCC optimize("O3") // vectorize the accumulator and dense loops below (not the engine)
+
 enum Kind { NONE_KIND, LINEAR, NNUE };
 static Kind kind = NONE_KIND;
 static bool haveWeights = false;
-static float W[3][14];                   // linear
-static const int NNUE_IN = 200 + 5 + 3;  // cells (row-major, row 0 = top), cleared, band
-static int H = 0;                        // nnue hidden size
-static std::vector<float> N1, B1, W2;    // [NNUE_IN][H], [H], [H]
-static float B2 = 0;
+static float W[3][14]; // linear
+// nnue: sparse 0/1 inputs -> accumulator of H (ReLU) -> H2 (ReLU, if H2 > 0) -> 1.
+// v1 inputs: 200 cells (row-major, row 0 = top), cleared (5), band (3).
+// v2 inputs: 200 cells, column height one-hot (10 x 21), column holes one-hot (10 x 8, capped
+// at 7), cleared (5), band (3), next piece of the sequence (7) (stackkit_net.own_search).
+static int nnueVersion = 0, H = 0, H2 = 0;
+static int inCleared = 200, inBand = 205, inNext = -1;
+static const int IN_HEIGHT = 200, IN_HOLES = 410;
+static std::vector<float> N1, B1, W2T, B2V, WO; // [IN][H], [H], [H][H2], [H2], [H2 or H]
+static float BO = 0;
 
 static bool readFloats(std::ifstream &f, std::vector<float> &v, size_t n) {
   v.resize(n);
@@ -80,9 +91,9 @@ static bool loadWeights(const char *path) {
   std::ifstream f(path);
   std::string a, b;
   int version = 0;
-  if (!(f >> a >> b >> version) || a != "own-rollout" || version != 1)
+  if (!(f >> a >> b >> version) || a != "own-rollout")
     return false;
-  if (b == "linear") {
+  if (b == "linear" && version == 1) {
     kind = LINEAR;
     for (auto &band : W)
       for (float &w : band)
@@ -90,40 +101,105 @@ static bool loadWeights(const char *path) {
           return false;
     return true;
   }
-  if (b == "nnue") {
-    kind = NNUE;
-    return (f >> H) && H > 0 && H <= 1024 && readFloats(f, N1, (size_t)NNUE_IN * H)
-           && readFloats(f, B1, H) && readFloats(f, W2, H) && (f >> B2);
+  if (b != "nnue" || (version != 1 && version != 2))
+    return false;
+  kind = NNUE;
+  nnueVersion = version;
+  int inputs = 208;
+  if (version == 1) {
+    if (!(f >> H) || H <= 0 || H > 4096)
+      return false;
+  } else {
+    if (!(f >> H >> H2 >> inputs) || H <= 0 || H > 4096 || H2 < 0 || H2 > 256 || inputs != 505)
+      return false;
+    inCleared = 490, inBand = 495, inNext = 498;
   }
-  return false;
+  if (!readFloats(f, N1, (size_t)inputs * H) || !readFloats(f, B1, H))
+    return false;
+  if (H2) { // file: W2 as H2 lines of H; stored transposed for the axpy loop
+    std::vector<float> w2;
+    if (!readFloats(f, w2, (size_t)H2 * H) || !readFloats(f, B2V, H2))
+      return false;
+    W2T.resize((size_t)H * H2);
+    for (int j = 0; j < H2; j++)
+      for (int i = 0; i < H; i++)
+        W2T[(size_t)i * H2 + j] = w2[(size_t)j * H + i];
+  }
+  return readFloats(f, WO, H2 ? H2 : H) && (f >> BO);
 }
 
-// Rollout (B): b2 + w2 . relu(b1 + sum of first-layer rows of the filled cells, cleared, band).
-// The first layer is accumulated incrementally: once per parent board (b1, band, its cells),
-// then per placement without a line clear only its 4 piece cells are added; a placement that
-// clears lines is summed from scratch.
-static void addCells(float *h, int r, unsigned x) { // the filled cells of row r
-  for (; x; x &= x - 1) {
-    const float *row = &N1[(size_t)(r * 10 + 9 - __builtin_ctz(x)) * H];
-    for (int j = 0; j < H; j++)
-      h[j] += row[j];
-  }
-}
-
-static void nnueBase(const unsigned board[20], int band, float *h) {
+static void addRow(float *__restrict h, int input) {
+  const float *row = &N1[(size_t)input * H];
   for (int j = 0; j < H; j++)
-    h[j] = B1[j] + N1[(size_t)(205 + band) * H + j];
+    h[j] += row[j];
+}
+
+static void subRow(float *__restrict h, int input) {
+  const float *row = &N1[(size_t)input * H];
+  for (int j = 0; j < H; j++)
+    h[j] -= row[j];
+}
+
+static void addCells(float *h, int r, unsigned x) { // the filled cells of row r
+  for (; x; x &= x - 1)
+    addRow(h, r * 10 + 9 - __builtin_ctz(x));
+}
+
+// Per-column height and filled-cell count of a board (holes = height - filled).
+static void columnStats(const unsigned board[20], int height[10], int filled[10]) {
+  for (int c = 0; c < 10; c++)
+    height[c] = filled[c] = 0;
+  for (int r = 0; r < 20; r++)
+    for (unsigned x = board[r]; x; x &= x - 1) {
+      const int c = 9 - __builtin_ctz(x);
+      filled[c]++;
+      if (!height[c])
+        height[c] = 20 - r;
+    }
+}
+
+static int heightInput(int c, int h) { return IN_HEIGHT + c * 21 + h; }
+static int holesInput(int c, int h, int f) { return IN_HOLES + c * 8 + std::min(h - f, 7); }
+
+// Accumulator of a whole board (everything but lines cleared).
+static void nnueBase(const unsigned board[20], int band, int next, float *h) {
+  for (int j = 0; j < H; j++)
+    h[j] = B1[j];
+  addRow(h, inBand + band);
+  if (inNext >= 0 && next >= 0)
+    addRow(h, inNext + next);
   for (int r = 0; r < 20; r++)
     addCells(h, r, board[r]);
+  if (nnueVersion == 2) {
+    int height[10], filled[10];
+    columnStats(board, height, filled);
+    for (int c = 0; c < 10; c++) {
+      addRow(h, heightInput(c, height[c]));
+      addRow(h, holesInput(c, height[c], filled[c]));
+    }
+  }
 }
 
-static float nnueOut(const float *h) {
-  float s = B2;
-  for (int j = 0; j < H; j++)
-    s += (h[j] > 0 ? h[j] : 0) * W2[j];
+static float nnueOut(const float *h, float *z) {
+  float s = BO;
+  if (!H2) {
+    for (int j = 0; j < H; j++)
+      s += (h[j] > 0 ? h[j] : 0) * WO[j];
+    return s;
+  }
+  for (int k = 0; k < H2; k++)
+    z[k] = B2V[k];
+  for (int i = 0; i < H; i++) {
+    if (h[i] <= 0)
+      continue;
+    const float a = h[i], *w = &W2T[(size_t)i * H2];
+    for (int k = 0; k < H2; k++)
+      z[k] += a * w[k];
+  }
+  for (int k = 0; k < H2; k++)
+    s += (z[k] > 0 ? z[k] : 0) * WO[k];
   return s;
 }
-
 static int popcount(unsigned x) { return __builtin_popcount(x); }
 
 // D-T features (pack.DT_NAMES order) of one placement: rows before, rows after clear, piece rows
@@ -203,38 +279,62 @@ static void pieceRows(const Piece *piece, const LockPlacement &p, unsigned out[4
     out[k] = SHIFTBY(piece->rowsByRotation[p.rotationIndex][k], p.x) & FULL_ROW;
 }
 
-// The learned rollout's argmax over the placements (linear or nnue, from the weights file).
-static LockPlacement pickLearned(const GameState &state, const Piece *piece,
+// The learned rollout's argmax over the placements (linear or nnue, from the weights file);
+// `next` is the piece after this one in the sequence (an nnue v2 input).
+static LockPlacement pickLearned(const GameState &state, const Piece *piece, int next,
                                  const std::vector<LockPlacement> &placements, long long &scored) {
   const int band = (state.level >= 19) + (state.level >= 29);
   const float *w = W[band];
-  std::vector<float> h(H), base(H);
+  std::vector<float> h(H), base(H), z(H2);
   unsigned before[20], after[20], piece4[4];
   unsigned int board[20];
+  int height[10], filled[10];
   rows20(state.board, before);
-  if (kind == NNUE)
-    nnueBase(before, band, base.data());
+  if (kind == NNUE) {
+    nnueBase(before, band, next, base.data());
+    columnStats(before, height, filled);
+  }
   float best = 0;
   size_t bestI = 0;
   for (size_t i = 0; i < placements.size(); i++) {
     const int cleared = getNewBoardAndLinesCleared(state.board, placements[i], board);
     float s;
     if (kind == NNUE) {
-      if (cleared) {
+      if (cleared) { // rows moved: from scratch
         rows20(board, after);
-        nnueBase(after, band, h.data());
-      } else {
+        nnueBase(after, band, next, h.data());
+      } else { // parent + the piece's cells (+ its columns' new height and holes)
         h = base;
+        const int y = placements[i].y;
         pieceRows(piece, placements[i], piece4);
+        unsigned cols = 0;
         for (int k = 0; k < 4; k++)
-          if (placements[i].y + k >= 0 && placements[i].y + k < 20)
-            addCells(h.data(), placements[i].y + k, piece4[k]);
+          if (y + k >= 0 && y + k < 20) {
+            addCells(h.data(), y + k, piece4[k]);
+            cols |= piece4[k];
+          }
+        if (nnueVersion == 2)
+          for (unsigned x = cols; x; x &= x - 1) {
+            const int c = 9 - __builtin_ctz(x), bit = 1 << (9 - c);
+            int nh = height[c], nf = filled[c];
+            for (int k = 3; k >= 0; k--)
+              if (y + k >= 0 && y + k < 20 && (piece4[k] & bit)) {
+                nf++;
+                nh = std::max(nh, 20 - (y + k));
+              }
+            if (nh != height[c]) {
+              subRow(h.data(), heightInput(c, height[c]));
+              addRow(h.data(), heightInput(c, nh));
+            }
+            const int was = holesInput(c, height[c], filled[c]), now = holesInput(c, nh, nf);
+            if (now != was) {
+              subRow(h.data(), was);
+              addRow(h.data(), now);
+            }
+          }
       }
-      const float *c = &N1[(size_t)(200 + cleared) * H];
-      for (int j = 0; j < H; j++)
-        h[j] += c[j];
-      s = nnueOut(h.data());
-    } else {
+      addRow(h.data(), inCleared + cleared);
+      s = nnueOut(h.data(), z.data());    } else {
       rows20(board, after);
       pieceRows(piece, placements[i], piece4);
       float f[9];
@@ -304,7 +404,8 @@ static void playout(GameState state, const Search &S, const int *seq, int length
       best = pickLockPlacement(state, ctx, placements);
       out.scored += (long long)placements.size();
     } else {
-      best = pickLearned(state, piece, placements, out.scored);
+      const int after = i + 1 < length ? seq[i + 1] : nextPiece;
+      best = pickLearned(state, piece, after, placements, out.scored);
     }
     GameState next = advanceGameState(state, best, ctx);
     if (i == length - 1) {

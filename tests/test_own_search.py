@@ -14,13 +14,18 @@ from stackkit_net.nn.search import TRANSITION
 from stackkit_net.own_search import (
     Driver,
     LinearRollout,
+    Nnue2Rollout,
     NnueRollout,
     OwnSearch,
     board_string,
+    column_stats,
     export_nnue,
+    export_nnue2,
     export_rollout,
     load_nnue,
+    load_nnue2,
     load_rollout,
+    nnue2_scores,
     nnue_scores,
     position_seed,
     rollout_scores,
@@ -185,6 +190,39 @@ def random_nnue(path, seed, hidden=8):
     return m, load_nnue(path)
 
 
+def random_nnue2(path, seed, h1=16, h2=8):
+    torch.manual_seed(seed)
+    m = Nnue2Rollout(h1, h2)
+    with torch.no_grad():
+        m.l1.bias.add_(0.3)  # most units active, so heights and holes matter
+    export_nnue2(m, path)
+    return m, load_nnue2(path)
+
+
+@pytest.mark.parametrize("h2", [0, 8])
+def test_nnue2_export_round_trip(tmp_path, h2):
+    m, net = random_nnue2(tmp_path / "b2.txt", 0, 16, h2)
+    g = torch.Generator().manual_seed(1)
+    board = (torch.rand(30, 200, generator=g) < 0.4).to(torch.uint8)
+    cleared = torch.randint(0, 5, (30,), generator=g)
+    nxt = torch.randint(0, 7, (30,), generator=g)
+    for level in (18, 19, 29):
+        bands = torch.full((30,), (level >= 19) + (level >= 29))
+        ref = m(board, cleared, bands, nxt).detach().numpy()
+        got = nnue2_scores(net, board.numpy(), cleared.numpy(), level, nxt.numpy())
+        assert np.allclose(got, ref, atol=1e-4)
+    with pytest.raises(ValueError):
+        load_nnue(tmp_path / "b2.txt")
+
+
+def test_column_stats():
+    cells = torch.zeros(1, 20, 10, dtype=torch.uint8)
+    cells[0, 5, 0] = cells[0, 19, 0] = cells[0, 10, 3] = 1  # column 0: top at row 5, 13 holes
+    height, holes = column_stats(cells.reshape(1, 200))
+    assert height[0].tolist() == [15, 0, 0, 10, 0, 0, 0, 0, 0, 0]
+    assert holes[0].tolist() == [13, 0, 0, 9, 0, 0, 0, 0, 0, 0]
+
+
 def test_nnue_export_round_trip(tmp_path):
     m, net = random_nnue(tmp_path / "b.txt", 0)
     g = torch.Generator().manual_seed(1)
@@ -200,17 +238,19 @@ def test_nnue_export_round_trip(tmp_path):
 
 
 @pytest.mark.engine
-@pytest.mark.parametrize("kind", ["linear", "nnue"])
+@pytest.mark.parametrize("kind", ["linear", "nnue", "nnue2"])
 def test_learned_rollout_matches_python(tmp_path, kind):
     """A playout of length 1: the C++ rollout's move is the argmax of the same weights on
     Python's inputs of the same candidates (pack.dt_features for linear, cells for nnue)."""
-    p = positions(3)[2]
     checked = 0
     for seed in range(3):
+        p = positions(3)[seed]
         if kind == "linear":
             w = random_weights(tmp_path / f"w{seed}.txt", seed)
-        else:
+        elif kind == "nnue":
             _, net = random_nnue(tmp_path / f"w{seed}.txt", seed)
+        else:
+            _, net = random_nnue2(tmp_path / f"w{seed}.txt", seed)
         seqs = sample_sequences(p["next_piece"], 8, 2, seed)
         d = Driver(tmp_path / f"w{seed}.txt")
         try:
@@ -234,7 +274,11 @@ def test_learned_rollout_matches_python(tmp_path, kind):
                     sc = rollout_scores(w, c["dt"], cl, meta[i, 0])
                     assert cands[int(np.argmax(sc))][2] == rows[i, 20:40].tolist()
                 else:  # float sums differ in order: the chosen one is best up to rounding
-                    sc = nnue_scores(net, np.unpackbits(c["bits"], axis=1), cl, meta[i, 0])
+                    bits = np.unpackbits(c["bits"], axis=1)
+                    if kind == "nnue":
+                        sc = nnue_scores(net, bits, cl, meta[i, 0])
+                    else:  # the leaf's next piece is the sequence's second piece
+                        sc = nnue2_scores(net, bits, cl, meta[i, 0], int(seqs[i, 1]))
                     got = max(s for s, x in zip(sc, cands, strict=True)
                               if x[2] == rows[i, 20:40].tolist())  # fmt: skip
                     assert got >= sc.max() - 1e-4
@@ -270,3 +314,20 @@ def test_own_search_agent(tmp_path):
     finally:
         ag.close()
     assert ag.stats["moves"] == 8 and ag.stats["scored"] > 0
+
+
+def test_rollout_metrics_and_target():
+    from stackkit_net.rollout import metrics, target
+
+    # two positions: 3 and 2 candidates; scores pick the best in the first, a -20 one in the second
+    vs = {"ncand": np.array([3, 2]), "off": np.array([0, 3]),
+          "rating": np.array([1.0, 5.0, 2.0, -15.0, 5.0], np.float32)}  # fmt: skip
+    m = metrics(np.array([0, 9, 1, 3, 2], np.float32), vs)
+    assert m["positions"] == 2 and m["top1"] == 0.5
+    assert m["regret"] == pytest.approx(10.0) and m["blunder"] == 0.5
+    mask = torch.tensor([[True, True, False]])
+    r, lo = torch.tensor([[0.0, 4.9, -torch.inf]]), torch.tensor([[0.0, 0.0, -torch.inf]])
+    t = target(r, lo, mask, alpha=0.5, temp=1.0, tau=4.9)
+    e = 1 / (1 + np.e)
+    assert torch.allclose(t[0, :2], torch.tensor([0.5 * 0.5 + 0.5 * e, 0.5 * 0.5 + 0.5 * (1 - e)]))
+    assert t[0, 2] == 0

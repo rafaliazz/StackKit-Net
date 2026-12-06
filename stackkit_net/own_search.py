@@ -172,6 +172,108 @@ def load_nnue(path) -> dict:
     return {"w1": w1, "b1": v[NNUE_IN * h : NNUE_IN * h + h], "w2": v[-h - 1 : -1], "b2": v[-1]}
 
 
+NNUE2_HEADER = "own-rollout nnue 2"
+# v2 inputs, all sparse 0/1 (so the first layer is a sum of rows, updated incrementally):
+# 200 cells, per-column height one-hot (10 x 21), per-column hole count one-hot (10 x 8, capped at
+# 7), lines cleared (5), band (3), next piece of the sequence (7). Height and holes are hand-picked
+# input descriptions, approved by the owner; all weights are learned.
+V2_HEIGHT, V2_HOLES, V2_CLEARED, V2_BAND, V2_NEXT, NNUE2_IN = 200, 410, 490, 495, 498, 505
+
+
+def column_stats(cells: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """cells [n, 200] (row 0 = top) -> per-column height [n, 10] and holes [n, 10] (empty cells
+    below the column's top filled cell)."""
+    c = cells.reshape(-1, 20, 10).bool()
+    top = torch.where(c.any(1), c.float().argmax(1), torch.full_like(c[:, 0], 20, dtype=torch.long))
+    height = 20 - top
+    return height, height - c.sum(1)
+
+
+def nnue2_inputs(cells, cleared, bands, nxt) -> torch.Tensor:
+    """Active input indices as a dense 0/1 matrix [n, NNUE2_IN]."""
+    n = len(cells)
+    height, holes = column_stats(cells)
+    x = torch.zeros(n, NNUE2_IN, device=cells.device)
+    x[:, :200] = cells.float()
+    cols = torch.arange(10, device=cells.device)
+    rows = torch.arange(n, device=cells.device)[:, None]
+    x[rows, V2_HEIGHT + cols * 21 + height] = 1
+    x[rows, V2_HOLES + cols * 8 + holes.clamp(max=7)] = 1
+    x[rows[:, 0], V2_CLEARED + cleared] = 1
+    x[rows[:, 0], V2_BAND + bands] = 1
+    x[rows[:, 0], V2_NEXT + nxt] = 1
+    return x
+
+
+class Nnue2Rollout(nn.Module):
+    """NNUE-style rollout: sparse inputs -> wide accumulator (h1, ReLU) -> h2 (ReLU) -> 1;
+    h2 = 0 drops the middle layer."""
+
+    def __init__(self, h1: int = 256, h2: int = 32):
+        super().__init__()
+        self.h1, self.h2 = h1, h2
+        self.l1 = nn.Linear(NNUE2_IN, h1)
+        self.l2 = nn.Linear(h1, h2) if h2 else None
+        self.out = nn.Linear(h2 or h1, 1)
+
+    def forward(self, cells, cleared, bands, nxt):
+        x = torch.relu(self.l1(nnue2_inputs(cells, cleared, bands, nxt)))
+        if self.l2 is not None:
+            x = torch.relu(self.l2(x))
+        return self.out(x)[:, 0]
+
+
+def export_nnue2(model: Nnue2Rollout, path) -> None:
+    """Header; "h1 h2 inputs"; W1 (one line of h1 per input); b1; W2 (one line of h1 per middle
+    unit) and b2 if h2; output weights; output bias."""
+    g = lambda t: t.detach().cpu().numpy()  # noqa: E731
+    rows = [*g(model.l1.weight).T, g(model.l1.bias)]
+    if model.l2 is not None:
+        rows += [*g(model.l2.weight), g(model.l2.bias)]
+    rows += [g(model.out.weight)[0], g(model.out.bias)]
+    text = "\n".join(" ".join(f"{v:.9g}" for v in np.asarray(r, np.float32)) for r in rows)
+    Path(path).write_text(f"{NNUE2_HEADER}\n{model.h1} {model.h2} {NNUE2_IN}\n{text}\n")
+
+
+def load_nnue2(path) -> dict:
+    head, sizes, *rest = Path(path).read_text().splitlines()
+    if head.strip() != NNUE2_HEADER:
+        raise ValueError(f"{path}: expected header {NNUE2_HEADER!r}, got {head!r}")
+    h1, h2, n_in = map(int, sizes.split())
+    if n_in != NNUE2_IN:
+        raise ValueError(f"{path}: {n_in} inputs, this version reads {NNUE2_IN}")
+    v = np.array([float(x) for r in rest for x in r.split()], dtype=np.float32)
+    want = n_in * h1 + h1 + (h2 * h1 + h2 if h2 else 0) + (h2 or h1) + 1
+    if v.size != want:
+        raise ValueError(f"{path}: expected {want} weights, got {v.size}")
+    at = 0
+
+    def take(n, shape=None):
+        nonlocal at
+        out = v[at : at + n]
+        at += n
+        return out.reshape(shape) if shape else out
+
+    net = {"h1": h1, "h2": h2, "w1": take(n_in * h1, (n_in, h1)), "b1": take(h1)}
+    if h2:
+        net["w2"], net["b2"] = take(h2 * h1, (h2, h1)), take(h2)
+    net["wo"], net["bo"] = take(h2 or h1), take(1)[0]
+    return net
+
+
+def nnue2_scores(net: dict, cells, cleared, level, nxt) -> np.ndarray:
+    """The C++ rollout v2's scores (float32)."""
+    n = len(cleared)
+    t = torch.as_tensor
+    b = t(band(np.broadcast_to(level, n)))
+    x = nnue2_inputs(t(np.asarray(cells)).reshape(n, 200), t(np.asarray(cleared)).long(), b,
+                     t(np.broadcast_to(nxt, n).astype(np.int64))).numpy()  # fmt: skip
+    h = np.maximum(x @ net["w1"] + net["b1"], 0)
+    if net["h2"]:
+        h = np.maximum(h @ net["w2"].T + net["b2"], 0)
+    return h @ net["wo"] + net["bo"]
+
+
 def nnue_scores(net: dict, cells, cleared, level) -> np.ndarray:
     """The C++ rollout (B)'s scores (float32): cells [n, 200] 0/1, lines cleared [n], level."""
     cells = np.asarray(cells, dtype=np.float32).reshape(len(cleared), 200)
