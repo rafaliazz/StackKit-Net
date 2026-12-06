@@ -189,6 +189,15 @@ def column_stats(cells: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return height, height - c.sum(1)
 
 
+def nnue2_extras(cells, cleared, bands, nxt) -> torch.Tensor:
+    """Indices [n, 23] of the active non-cell inputs: heights, holes, cleared, band, next."""
+    height, holes = column_stats(cells)
+    cols = torch.arange(10, device=cells.device)
+    return torch.cat([V2_HEIGHT + cols * 21 + height, V2_HOLES + cols * 8 + holes.clamp(max=7),
+                      torch.stack([V2_CLEARED + cleared, V2_BAND + bands, V2_NEXT + nxt], 1)],
+                     1).long()  # fmt: skip
+
+
 def nnue2_inputs(cells, cleared, bands, nxt) -> torch.Tensor:
     """Active input indices as a dense 0/1 matrix [n, NNUE2_IN]."""
     n = len(cells)
@@ -217,7 +226,11 @@ class Nnue2Rollout(nn.Module):
         self.out = nn.Linear(h2 or h1, 1)
 
     def forward(self, cells, cleared, bands, nxt):
-        x = torch.relu(self.l1(nnue2_inputs(cells, cleared, bands, nxt)))
+        # cells densely, the 23 one-hot extras as a sum of weight rows (no [n, 505] matrix)
+        w = self.l1.weight.T
+        x = cells.float() @ w[:200] + self.l1.bias
+        x = x + nn.functional.embedding_bag(nnue2_extras(cells, cleared, bands, nxt), w, mode="sum")
+        x = torch.relu(x)
         if self.l2 is not None:
             x = torch.relu(self.l2(x))
         return self.out(x)[:, 0]
