@@ -45,7 +45,9 @@
 //   board|level|lines|cur|next|timeline|playouts|length|breadth|aggression|-1|
 // followed by PAIRS|ROLLOUT|SEQS|, where
 //   PAIRS   = "r,x,y,r,x,y;..." (first and second placement per pair) or "sr"
-//   ROLLOUT = "w" (weights file) or "sr"
+//   ROLLOUT = "w" (weights file), "wlog" (the same, and "states": level, lines, piece, next
+//             piece and 20 rows of every state the rollout faced in the first 8 playouts of each
+//             pair, for DAgger), or "sr"
 //   SEQS    = playouts x (length + 1) piece digits, row-major (the last piece of a row is the
 //             leaf's next piece), or "canonical"
 // Writes one JSON line: hybrid_lookup's fields ("order", "pairs", "n", "s", "reward", "fe",
@@ -353,7 +355,7 @@ static LockPlacement pickLearned(const GameState &state, const Piece *piece, int
 }
 
 struct Out {
-  std::string s, reward, fe, meta, rows;
+  std::string s, reward, fe, meta, rows, states;
   long long scored = 0;
   double playoutMs = 0;
 };
@@ -374,13 +376,16 @@ struct Search {
   EvalContext root;
   AggressionLevel aggression;
   bool srRollout;
+  bool logStates; // rollout "wlog": also emit the states the rollout visits (DAgger)
 };
+
+static const int LOGGED_PLAYOUTS = 8; // per pair, with "wlog"
 
 static int rangeIndex(int level) { return isGravityDoubled(level) ? 0 : getGravity(level); }
 
 // One playout from `state` (after the pair) along `seq`; appends its fixed score or a leaf.
 static void playout(GameState state, const Search &S, const int *seq, int length, int nextPiece,
-                    Out &out) {
+                    Out &out, bool logStates = false) {
   float totalReward = 0;
   std::vector<LockPlacement> placements;
   for (int i = 0; i < length; i++) {
@@ -393,6 +398,11 @@ static void playout(GameState state, const Search &S, const int *seq, int length
       timeline = ctx->pieceRangeContext.inputFrameTimeline;
     }
     const Piece *piece = &PIECE_LIST[seq[i]];
+    if (logStates) { // level, lines, piece, next piece, 20 rows: a position the rollout faced
+      ints(out.states, {state.level, state.lines, seq[i], i + 1 < length ? seq[i + 1] : nextPiece});
+      for (int r = 0; r < 20; r++)
+        ints(out.states, {(int)(state.board[r] & FULL_ROW)});
+    }
     placements.clear();
     fastMoveSearch(state, piece, timeline, placements);
     if (placements.empty()) {
@@ -477,11 +487,11 @@ static std::string run(const std::string &line) {
             && line.find_first_not_of("01") == 200 && f[2].size() == 1 && f[3].size() == 1
             && f[2][0] >= '0' && f[2][0] <= '6' && f[3][0] >= '0' && f[3][0] <= '6'
             && !f[4].empty() && f[4].find_first_not_of("X.") == std::string::npos
-            && f[9] == "-1" && (f[11] == "w" || f[11] == "sr");
+            && f[9] == "-1" && (f[11] == "w" || f[11] == "wlog" || f[11] == "sr");
   if (!ok)
     return "{\"error\":\"expected board|level|lines|cur|next|timeline|playouts|length|breadth|"
            "aggression|-1|PAIRS|w or sr|SEQS|\"}";
-  if (f[11] == "w" && !haveWeights)
+  if (f[11] != "sr" && !haveWeights)
     return "{\"error\":\"rollout w needs a weights file argument\"}";
   const int level = std::stoi(f[0]), lines = std::stoi(f[1]);
   const int playoutCount = std::stoi(f[5]), length = std::stoi(f[6]), breadth = std::stoi(f[7]);
@@ -491,6 +501,7 @@ static std::string run(const std::string &line) {
                  : f[8] == "hyper" ? HYPER
                                    : (AggressionLevel)-1;
   S.srRollout = f[11] == "sr";
+  S.logStates = f[11] == "wlog";
   if (S.aggression == (AggressionLevel)-1 || playoutCount <= 0 || breadth <= 0 || length <= 0
       || length >= SEQUENCE_LENGTH)
     return "{\"error\":\"needs playouts, 0 < length < " + std::to_string(SEQUENCE_LENGTH)
@@ -598,7 +609,8 @@ static std::string run(const std::string &line) {
       continue;
     for (int i = 0; i < n; i++) {
       const int *seq = sequences + i * stride;
-      playout(p.state, S, seq, length, length < stride ? seq[length] : -1, out);
+      playout(p.state, S, seq, length, length < stride ? seq[length] : -1, out,
+              S.logStates && i < LOGGED_PLAYOUTS);
     }
   }
   out.playoutMs =
@@ -612,7 +624,7 @@ static std::string run(const std::string &line) {
          + ",\"second\":" + jsonList(secondJson) + ",\"n\":" + std::to_string(n)
          + ",\"s\":" + jsonList(out.s) + ",\"reward\":" + jsonList(out.reward)
          + ",\"fe\":" + jsonList(out.fe) + ",\"meta\":" + jsonList(out.meta)
-         + ",\"rows\":" + jsonList(out.rows) + tail;
+         + ",\"rows\":" + jsonList(out.rows) + ",\"states\":" + jsonList(out.states) + tail;
 }
 
 int main(int argc, char **argv) {

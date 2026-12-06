@@ -54,10 +54,15 @@ class EnsTargets:
     pack.load() order (data/packed/ens-targets/*.npz: the 3-member 64-channel ensemble that the
     distilled net was trained to imitate), served per chunk. No GPU needed."""
 
-    def __init__(self, path, dirs):
+    def __init__(self, path, dirs, fallback: Path | None = None):
+        """Dirs beyond the file's own (e.g. rollout DAgger chunks) take logits from the
+        `distill` cache dir `fallback`."""
         z = np.load(path)
-        if [Path(x).name for x in z["dirs"]] != [Path(x).name for x in dirs]:
-            raise ValueError(f"{path} covers {list(z['dirs'])}, not {list(map(str, dirs))}")
+        own = [Path(x).name for x in z["dirs"]]
+        if [Path(x).name for x in dirs][: len(own)] != own:
+            raise ValueError(f"{path} covers {own}: list those --packed dirs first, in order")
+        self.fallback = fallback
+        dirs = list(dirs)[: len(own)]
         self.logp = z["logp"].astype(np.float16)
         self.at, n = {}, 0
         for p in chunk_paths(dirs):
@@ -69,6 +74,8 @@ class EnsTargets:
             raise ValueError(f"{path}: {len(self.logp)} candidates, packed dirs have {n}")
 
     def get(self, chunk: Path) -> np.ndarray:
+        if str(chunk) not in self.at:
+            return np.load(cache_path(self.fallback, chunk))
         a, b = self.at[str(chunk)]
         return self.logp[a:b]
 
@@ -171,6 +178,7 @@ def train(model, dirs, cache: Path, epochs=4, alpha=1.0, temp=1.0, tau=4.9, lr=3
         for p in rng.permutation(np.array(paths, dtype=object)):
             d = load_chunk(p, cache)
             keep = np.nonzero(~is_val(d["seed"], val_frac))[0]
+            a_chunk = 1.0 if np.isnan(d["rating"]).any() else alpha  # DAgger chunks: net only
             use = ("bits", "cleared", "rating", "logits", "ncand", "off", "level", "next")
             g = {k: torch.as_tensor(np.ascontiguousarray(d[k])).to(device) for k in use}
             g["cleared"], g["ncand"] = g["cleared"].long(), g["ncand"].long()
@@ -184,7 +192,7 @@ def train(model, dirs, cache: Path, epochs=4, alpha=1.0, temp=1.0, tau=4.9, lr=3
                     args += (g["next"][b].long().repeat_interleave(g["ncand"][b]),)
                 s = spread(model(*args), mask)
                 tg = target(spread(g["rating"][ci], mask), spread(g["logits"][ci], mask), mask,
-                            alpha, temp, tau)  # fmt: skip
+                            a_chunk, temp, tau)  # fmt: skip
                 loss = listwise_kl(s, tg, mask)
                 opt.zero_grad()
                 loss.backward()
@@ -278,6 +286,76 @@ def table(vs: dict, files: dict, out: Path | None = None) -> dict:
     return res
 
 
+def dagger_collect(out: Path, rollout, records_dir: Path, roots: int, every: int = 4,
+                   playouts: int = 8, length: int = 6, seed: int = 0) -> dict:  # fmt: skip
+    """DAgger for the rollout: states the rollout itself visits inside own-search playouts.
+
+    Roots: train-split positions (pack.is_val false, never a benchmark position) of a teacher
+    dataset's labelled records, so the validation split stays clean. For each root the driver
+    plays StackRabbit's 12-pair shortlist (only where the playouts start; no network needed) with
+    `rollout` on sampled sequences and logs the states of the first 8 playouts per pair; every
+    `every`-th state is kept. Each kept state becomes a packed position (pack.py format, rating
+    NaN: labels come from the big network's policy, `distill`)."""
+    from stackkit_net.data.generate import read_records
+    from stackkit_net.data.pack import benchmark_keys, candidates, position_key
+    from stackkit_net.engine import Afterstates, encode_request
+    from stackkit_net.own_search import Driver, board_string, position_seed, sample_sequences
+
+    banned, kept = benchmark_keys(), 0
+    pos = {k: [] for k in ("seed", "move", "level", "lines", "cur", "next", "tlen", "ncand")}
+    cand = {"bits": [], "cleared": [], "dt": []}
+    drv = Driver(rollout)
+    try:
+        with Afterstates() as af:
+            for r in read_records(records_dir):
+                if kept >= roots:
+                    break
+                if not r["ratings"] or is_val(np.array([r["seed"]]))[0]:
+                    continue
+                if position_key(r["board"], r["level"], r["curPiece"], r["nextPiece"]) in banned:
+                    continue
+                p = {"board": r["board"], "level": r["level"], "lines": r["lines"],
+                     "cur_piece": r["curPiece"], "next_piece": r["nextPiece"],
+                     "timeline": r["timeline"]}  # fmt: skip
+                seqs = sample_sequences(
+                    p["next_piece"], playouts, length + 1, position_seed(p, seed)
+                )
+                req = encode_request(*(p[k] for k in ("board", "level", "lines", "cur_piece",
+                                                      "next_piece", "timeline")),
+                                     playouts, length, 12)  # fmt: skip
+                rec = drv(req + f"sr|wlog|{''.join(map(str, seqs.ravel().tolist()))}|")
+                st = np.array(rec["states"], dtype=np.int64).reshape(-1, 24)[::every]
+                for j, s in enumerate(st):
+                    board = board_string(s[4:])
+                    cs = af(board, int(s[0]), int(s[1]), int(s[2]), r["timeline"])
+                    if not cs or s[3] < 0:
+                        continue
+                    c = candidates({"board": board}, cs)
+                    vals = (r["seed"], r["move"] * 1000 + j, s[0], s[1], s[2], s[3],
+                            len(r["timeline"]), len(cs))  # fmt: skip
+                    for k, v in zip(pos, vals, strict=True):
+                        pos[k].append(v)
+                    for k in cand:
+                        cand[k].append(c[k])
+                kept += 1
+    finally:
+        drv.close()
+    types = dict(seed=np.int64, move=np.int32, level=np.uint8, lines=np.int16, cur=np.int8,
+                 next=np.int8, tlen=np.int8, ncand=np.uint8)  # fmt: skip
+    arrays = {k: np.array(v, dtype=types[k]) for k, v in pos.items()}
+    arrays |= {k: np.concatenate(v) for k, v in cand.items()}
+    arrays["dt"] = arrays["dt"].astype(np.float16)
+    arrays["rating"] = np.full(len(arrays["cleared"]), np.nan, np.float16)
+    arrays["round"] = np.zeros(len(arrays["ncand"]), np.uint8)
+    Path(out).mkdir(parents=True, exist_ok=True)
+    np.savez(Path(out) / "chunk-00000.npz", **arrays)
+    res = {"roots": kept, "positions": len(arrays["ncand"]), "rollout": str(rollout),
+           "candidates": len(arrays["cleared"]), "every": every, "playouts": playouts,
+           "length": length}  # fmt: skip
+    (Path(out) / "dagger.json").write_text(json.dumps(res, indent=1) + "\n")
+    return res
+
+
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -295,6 +373,13 @@ def main(argv=None) -> None:
     t.add_argument("--tau", type=float, default=4.9, help="teacher softmax(rating / tau)")
     t.add_argument("--lr", type=float, default=3e-3)
     t.add_argument("--batch", type=int, default=1024)
+    g = sub.add_parser("dagger-collect")
+    g.add_argument("out", type=Path)
+    g.add_argument("--rollout", type=Path, required=True)
+    g.add_argument("--records", type=Path, required=True, help="teacher dataset dir (data/v1)")
+    g.add_argument("--roots", type=int, default=300)
+    g.add_argument("--every", type=int, default=4)
+    g.add_argument("--threads", type=int, default=1)
     b = sub.add_parser("table")
     b.add_argument("out", type=Path)
     b.add_argument("--rollout", action="append", default=[], help="NAME=FILE")
@@ -307,9 +392,11 @@ def main(argv=None) -> None:
         p.add_argument("--ens", type=Path, help="ensemble targets .npz (instead of --cache)")
     a = ap.parse_args(argv)
     torch.set_num_threads(a.threads)
-    if a.cmd != "distill" and a.ens:
-        a.cache = EnsTargets(a.ens, a.packed)
-    if a.cmd == "distill":
+    if a.cmd in ("train", "table") and a.ens:
+        a.cache = EnsTargets(a.ens, a.packed, a.cache)
+    if a.cmd == "dagger-collect":
+        print(json.dumps(dagger_collect(a.out, a.rollout, a.records, a.roots, a.every), indent=1))
+    elif a.cmd == "distill":
         distill(a.ckpt, a.packed, a.cache, a.device)
     elif a.cmd == "train":
         model = NnueRollout(a.hidden) if a.kind == "nnue1" else Nnue2Rollout(a.hidden, a.h2)

@@ -331,3 +331,21 @@ def test_rollout_metrics_and_target():
     e = 1 / (1 + np.e)
     assert torch.allclose(t[0, :2], torch.tensor([0.5 * 0.5 + 0.5 * e, 0.5 * 0.5 + 0.5 * (1 - e)]))
     assert t[0, 2] == 0
+
+
+@pytest.mark.engine
+def test_wlog_emits_rollout_states(tmp_path):
+    """Rollout "wlog": the states of the first 8 playouts per pair, each a legal position."""
+    random_weights(tmp_path / "w.txt", 0)
+    p = positions(1)[0]
+    seqs = sample_sequences(p["next_piece"], 10, 4, 0)
+    d = Driver(tmp_path / "w.txt")
+    try:
+        rec = d(pipe(p, f"sr|wlog|{''.join(map(str, seqs.ravel()))}|", 10, 3))
+    finally:
+        d.close()
+    st = np.array(rec["states"]).reshape(-1, 24)
+    played = sum(x[2] for x in rec["pairs"])
+    assert len(st) <= played * 8 * 3 and len(st) >= played * 8  # deaths end playouts early
+    assert set(st[:, 2]) <= set(range(7)) and set(st[:, 3]) <= set(range(7))
+    assert (st[:, 4:] < 1024).all() and (st[:, 4:] != 1023).all()  # no full rows left
