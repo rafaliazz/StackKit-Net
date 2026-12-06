@@ -16,6 +16,11 @@ epochs without a new best val KL.
 in load() order, with that data's `ncand` and `rating` for an alignment check) mixes in a second
 policy target: policy loss = a * KL(softmax(logp) || student) + (1 - a) * KL(teacher || student),
 a = --soft-weight. Validation then also logs val_kl_soft and selects best.pt on the mixed loss.
+The file may cover only the first loaded dirs (e.g. teacher data + DAgger rounds, then new data):
+positions after it get the teacher target, softmax(max(rating, floor) / tau), as their soft target.
+
+--init CKPT fine-tunes from a checkpoint: architecture and input normalisation come from it (the
+architecture flags are ignored); optimizer and LR schedule start fresh.
 
 Usage: python -m stackkit_net.nn.train PACKED [PACKED ...] RUN [--channels 32] [--epochs 10] ...
 """
@@ -255,6 +260,7 @@ def parse(argv=None):
     ap.add_argument(
         "--gpu-mem-gb", type=float, default=3.5, help="cap on the CUDA cache; see cap_gpu_memory"
     )
+    ap.add_argument("--init", type=Path, help="fine-tune from this checkpoint")
     ap.add_argument(
         "--resume",
         action="store_true",
@@ -262,6 +268,18 @@ def parse(argv=None):
         "best val carried over; the optimizer state restarts)",
     )
     return ap.parse_args(argv)
+
+
+def soft_logits(z, d: dict, tau: float, floor: float) -> np.ndarray | None:
+    """Per-candidate soft-target logits: the file's `logp` where it covers the data (a prefix of
+    positions), the teacher's max(rating, floor) / tau after it. None if the prefix differs."""
+    n, c = len(z["ncand"]), len(z["logp"])
+    if not (
+        np.array_equal(z["ncand"], d["ncand"][:n]) and np.array_equal(z["rating"], d["rating"][:c])
+    ):
+        return None
+    tail = np.maximum(d["rating"][c:].astype(np.float32), floor) / tau
+    return np.concatenate([z["logp"].astype(np.float32), tail])
 
 
 def resume_state(net, opt, sched, run: Path, batches_per_epoch: int) -> tuple[int, float, int]:
@@ -288,12 +306,9 @@ def main(argv=None) -> None:
     if a.depth0 and "depth0" not in d:
         raise SystemExit(f"{a.packed} has no depth0 array; repack it (stackkit_net.data.pack)")
     if a.soft_target:
-        z = np.load(a.soft_target)
-        if not (
-            np.array_equal(z["ncand"], d["ncand"]) and np.array_equal(z["rating"], d["rating"])
-        ):
+        d["soft"] = soft_logits(np.load(a.soft_target), d, a.tau, a.rating_floor)
+        if d["soft"] is None:
             raise SystemExit(f"{a.soft_target} is not aligned with {a.packed}")
-        d["soft"] = z["logp"]
     val = is_val(d["seed"], a.val_frac)
     tr_idx, va_idx = np.flatnonzero(~val), np.flatnonzero(val)
     cand_tr = np.repeat(~val, d["ncand"])
@@ -332,7 +347,7 @@ def main(argv=None) -> None:
     weights = torch.as_tensor(weights, device=a.device)
     del d, gap  # training reads only the device copies; frees ~1.1 GB of host RAM at 1M
 
-    net = build(a, dt_mean, dt_std).to(a.device)
+    net = M.load(a.init, a.device).train() if a.init else build(a, dt_mean, dt_std).to(a.device)
     opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=a.weight_decay)
     epoch_size = a.epoch_size or len(tr_idx)
     steps = a.epochs * -(-epoch_size // a.batch)
