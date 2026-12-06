@@ -99,17 +99,25 @@ static bool loadWeights(const char *path) {
 }
 
 // Rollout (B): b2 + w2 . relu(b1 + sum of first-layer rows of the filled cells, cleared, band).
-// ponytail: the first layer is recomputed per afterstate (~cells x H adds); an incremental
-// update from the parent board is the upgrade if this dominates the playout time.
-static float nnueScore(const unsigned after[20], int cleared, int band, float *h) {
+// The first layer is accumulated incrementally: once per parent board (b1, band, its cells),
+// then per placement without a line clear only its 4 piece cells are added; a placement that
+// clears lines is summed from scratch.
+static void addCells(float *h, int r, unsigned x) { // the filled cells of row r
+  for (; x; x &= x - 1) {
+    const float *row = &N1[(size_t)(r * 10 + 9 - __builtin_ctz(x)) * H];
+    for (int j = 0; j < H; j++)
+      h[j] += row[j];
+  }
+}
+
+static void nnueBase(const unsigned board[20], int band, float *h) {
   for (int j = 0; j < H; j++)
-    h[j] = B1[j] + N1[(size_t)(200 + cleared) * H + j] + N1[(size_t)(205 + band) * H + j];
+    h[j] = B1[j] + N1[(size_t)(205 + band) * H + j];
   for (int r = 0; r < 20; r++)
-    for (unsigned x = after[r]; x; x &= x - 1) {
-      const float *row = &N1[(size_t)(r * 10 + 9 - __builtin_ctz(x)) * H];
-      for (int j = 0; j < H; j++)
-        h[j] += row[j];
-    }
+    addCells(h, r, board[r]);
+}
+
+static float nnueOut(const float *h) {
   float s = B2;
   for (int j = 0; j < H; j++)
     s += (h[j] > 0 ? h[j] : 0) * W2[j];
@@ -200,19 +208,34 @@ static LockPlacement pickLearned(const GameState &state, const Piece *piece,
                                  const std::vector<LockPlacement> &placements, long long &scored) {
   const int band = (state.level >= 19) + (state.level >= 29);
   const float *w = W[band];
-  std::vector<float> h(H);
+  std::vector<float> h(H), base(H);
   unsigned before[20], after[20], piece4[4];
   unsigned int board[20];
   rows20(state.board, before);
+  if (kind == NNUE)
+    nnueBase(before, band, base.data());
   float best = 0;
   size_t bestI = 0;
   for (size_t i = 0; i < placements.size(); i++) {
     const int cleared = getNewBoardAndLinesCleared(state.board, placements[i], board);
-    rows20(board, after);
     float s;
     if (kind == NNUE) {
-      s = nnueScore(after, cleared, band, h.data());
+      if (cleared) {
+        rows20(board, after);
+        nnueBase(after, band, h.data());
+      } else {
+        h = base;
+        pieceRows(piece, placements[i], piece4);
+        for (int k = 0; k < 4; k++)
+          if (placements[i].y + k >= 0 && placements[i].y + k < 20)
+            addCells(h.data(), placements[i].y + k, piece4[k]);
+      }
+      const float *c = &N1[(size_t)(200 + cleared) * H];
+      for (int j = 0; j < H; j++)
+        h[j] += c[j];
+      s = nnueOut(h.data());
     } else {
+      rows20(board, after);
       pieceRows(piece, placements[i], piece4);
       float f[9];
       dtFeatures(before, after, piece4, placements[i].y, f);
