@@ -52,6 +52,8 @@ from stackkit_net.bench import stats
 from stackkit_net.data.generate import DEFAULT_CONFIG, hold, read_jsonl, read_records
 from stackkit_net.hybrid import Hybrid, played_keys
 
+MODULE = "stackkit_net.hybrid_improve"  # subprocess entry point; __name__ is "__main__" under -m
+
 AGENT = "stackkit_net.hybrid_improve:bench_agent()"
 SEED_SPAN = 100_000  # seeds per self-play run: [seed_base, seed_base + SEED_SPAN)
 ALPHA = 0.05
@@ -607,7 +609,7 @@ def evaluate_steps(name: str, root: Path, cfg: dict, d: Path, ckpt: Path) -> Non
     ) + ["--no-baselines"]
     env = dict(os.environ, STACKKIT_HYBRID_CKPT=str(ckpt), PYTHONUNBUFFERED="1")
     run_steps(root, [(f"{name}-bench", bench, d / "bench.json")], env)
-    return [(f"{name}-games", cli("-m", __name__, "games", d / "games.jsonl", checkpoint=ckpt,
+    return [(f"{name}-games", cli("-m", MODULE, "games", d / "games.jsonl", checkpoint=ckpt,
                                   n=g["n"], threads=cfg["threads"], max_moves=g["max_moves"],
                                   budget_h=g["budget_h"]), d / "games.jsonl")]  # fmt: skip
 
@@ -625,7 +627,7 @@ def leaf(root: Path) -> dict:
     orch = root.resolve().parents[1]
     L, d, at = cfg["leaf"], root / "leaf", lambda rel: orch / rel
     raw, packed, init = orch / "data/leaf-r1", orch / "data/packed/leaf-r1", at(cfg["init"])
-    new, me, env = d / "net" / "best.pt", ("-m", __name__), dict(os.environ, PYTHONUNBUFFERED="1")
+    new, me, env = d / "net" / "best.pt", ("-m", MODULE), dict(os.environ, PYTHONUNBUFFERED="1")
     d.mkdir(parents=True, exist_ok=True)
     collect = cli(*me, "selfplay", raw, checkpoint=init, mode="leaves", seed_base=L["seed_base"],
                   target=L["target"], round=L["round"], every=L["every"], top=L["top"],
@@ -677,7 +679,7 @@ def iterate(root: Path, k: int) -> dict:
     raw, packed, new = orch / f"data/xit-{k}", orch / f"data/packed/xit-{k}", d / "net" / "best.pt"
     dirs = [*(orch / a for a in cfg["anchor"]), orch / "data/packed/leaf-r1",
             *(orch / f"data/packed/xit-{j}" for j in range(1, k + 1))]  # fmt: skip
-    me, env = ("-m", __name__), dict(os.environ, PYTHONUNBUFFERED="1")
+    me, env = ("-m", MODULE), dict(os.environ, PYTHONUNBUFFERED="1")
     collect = cli(*me, "selfplay", raw, checkpoint=init, mode="ratings",
                   seed_base=X["seed_base"] + (k - 1) * SEED_SPAN, target=X["target"],
                   round=X["round"] + k, every=X["every"], threads=cfg["threads"],

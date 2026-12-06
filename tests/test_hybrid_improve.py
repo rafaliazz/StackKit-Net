@@ -204,3 +204,13 @@ def test_leaf_queries_are_the_positions_before_the_leaf_placement():
             after = rec["rows"][44 * i + 20 : 44 * i + 40]
             placements = af(q["board"], q["level"], q["lines"], q["curPiece"], "X.....")
             assert any(c[2] == after for c in placements), f"leaf {i}"
+
+
+def test_subprocess_entry_point_is_importable():
+    """Child steps run `python -m MODULE`; `__name__` would be "__main__" when the module itself
+    runs under -m, which python -m cannot resolve."""
+    import importlib
+
+    from stackkit_net import hybrid_improve
+
+    assert importlib.util.find_spec(hybrid_improve.MODULE) is not None
