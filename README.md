@@ -166,8 +166,10 @@ against the unmodified engine).
 - **Playout moves:** a fast learned rollout policy in C++. Rollout (A) is linear, per gravity
   band, on the 9 Dellacherie–Thiery features plus lines cleared. The features are fixed
   (hand-picked); the weights are learned (listwise KL to the teacher,
-  `python -m stackkit_net.own_search train-rollout OUT.txt --packed DIR ...`). Rollout (B), a tiny
-  network on the raw board, is the planned replacement.
+  `python -m stackkit_net.own_search train-rollout OUT.txt --packed DIR ...`). Rollout (B)
+  (`--kind nnue`) has no hand-picked features: a tiny network, 200 afterstate cells plus lines
+  cleared and band, then 32 ReLU units, then a score. It is trained the same way, and the
+  driver reads either kind from the weights file's header.
 - **Leaves:** the value head, batched, as in the hybrid. No fast-eval mix.
 
 Two things still come from StackRabbit:

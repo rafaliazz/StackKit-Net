@@ -20,13 +20,14 @@ engine_drivers/own_search driver against the unmodified engine). For each move:
 Rollout (A) is linear: per gravity band, w . 9 D-T features + c[lines cleared]. The D-T
 features are fixed hand-picked features; the weights are learned (listwise KL to the teacher's
 softmax(rating / tau), as nn.train). The owner prefers learned over hand-made judgements: (B), a
-tiny network on the raw board, is the planned replacement (openspec change own-search).
+tiny network on the 200 afterstate cells (+ lines cleared, band), has no hand-picked features;
+the driver reads either kind from the weights file's header (openspec change own-search).
 
 Test switches: rollout="sr" (StackRabbit's pickLockPlacement), shortlist="sr" (StackRabbit's
 pairs), sequences="canonical" (StackRabbit's batches): with all three the driver reproduces
 hybrid_lookup (tests/test_own_search.py).
 
-Usage: python -m stackkit_net.own_search train-rollout OUT.txt --packed DIR [--packed DIR ...]
+Usage: python -m stackkit_net.own_search train-rollout OUT.txt --packed DIR [...] [--kind nnue]
 """
 
 from __future__ import annotations
@@ -131,6 +132,130 @@ def rollout_scores(weights: np.ndarray, dt, cleared, level) -> np.ndarray:
     return (w[:, :N_DT] * dt).sum(1, dtype=np.float32) + w[np.arange(len(dt)), N_DT + cleared]
 
 
+# --- rollout policy (B) ------------------------------------------------------------------------
+
+NNUE_HEADER = "own-rollout nnue 1"
+NNUE_IN = 200 + 5 + BANDS  # afterstate cells (row-major, row 0 = top), lines cleared, band
+
+
+class NnueRollout(nn.Module):
+    """Tiny NNUE-style scorer: [cells, cleared one-hot, band one-hot] -> hidden ReLU -> 1."""
+
+    def __init__(self, hidden: int = 32):
+        super().__init__()
+        self.l1, self.l2 = nn.Linear(NNUE_IN, hidden), nn.Linear(hidden, 1)
+
+    def forward(self, cells, cleared, bands):
+        x = torch.cat([cells.float(), nn.functional.one_hot(cleared, 5).float(),
+                       nn.functional.one_hot(bands, BANDS).float()], 1)  # fmt: skip
+        return self.l2(torch.relu(self.l1(x)))[:, 0]
+
+
+def export_nnue(model: NnueRollout, path) -> None:
+    """Header, hidden size, one line of `hidden` first-layer weights per input, b1, w2, b2."""
+    w1 = model.l1.weight.detach().T.numpy()
+    rows = [*w1, model.l1.bias.detach().numpy(), model.l2.weight.detach()[0].numpy(),
+            model.l2.bias.detach().numpy()]  # fmt: skip
+    text = "\n".join(" ".join(f"{v:.9g}" for v in np.asarray(r, np.float32)) for r in rows)
+    Path(path).write_text(f"{NNUE_HEADER}\n{w1.shape[1]}\n{text}\n")
+
+
+def load_nnue(path) -> dict:
+    head, hidden, *rest = Path(path).read_text().splitlines()
+    if head.strip() != NNUE_HEADER:
+        raise ValueError(f"{path}: expected header {NNUE_HEADER!r}, got {head!r}")
+    h = int(hidden)
+    v = np.array([float(x) for r in rest for x in r.split()], dtype=np.float32)
+    if v.size != NNUE_IN * h + 2 * h + 1:
+        raise ValueError(f"{path}: expected {NNUE_IN * h + 2 * h + 1} weights, got {v.size}")
+    w1 = v[: NNUE_IN * h].reshape(NNUE_IN, h)
+    return {"w1": w1, "b1": v[NNUE_IN * h : NNUE_IN * h + h], "w2": v[-h - 1 : -1], "b2": v[-1]}
+
+
+def nnue_scores(net: dict, cells, cleared, level) -> np.ndarray:
+    """The C++ rollout (B)'s scores (float32): cells [n, 200] 0/1, lines cleared [n], level."""
+    cells = np.asarray(cells, dtype=np.float32).reshape(len(cleared), 200)
+    b = band(np.broadcast_to(level, len(cells)))
+    h = cells @ net["w1"][:200] + net["w1"][200 + np.asarray(cleared)] + net["w1"][205 + b]
+    return np.maximum(h + net["b1"], 0) @ net["w2"] + net["b2"]
+
+
+def train_nnue(dirs, out: Path, chunks=4, epochs=3, hidden=32, batch=1024, lr=3e-3, tau=4.9,
+               floor=-1000.0, val_frac=0.05) -> dict:  # fmt: skip
+    """Fit rollout (B) on the teacher's listwise target (same as (A)), minibatch Adam on the CPU;
+    export to `out` and write `out`.json with val metrics (and StackRabbit's depth-0 there)."""
+    from stackkit_net.data.pack import _array, is_val
+    from stackkit_net.nn.train import listwise_kl, policy_target
+
+    t0 = time.monotonic()
+    d = _subset(dirs, chunks)
+    paths = [p for x in dirs for p in sorted(Path(x).glob("chunk-*.npz"))[:chunks]]
+    bits = torch.as_tensor(np.concatenate([_array(p, "bits") for p in paths]))
+    off = torch.as_tensor(np.concatenate([[0], np.cumsum(d["ncand"], dtype=np.int64)[:-1]]))
+    ncand = torch.as_tensor(d["ncand"].astype(np.int64))
+    level = torch.as_tensor(d["level"].astype(np.int64))
+    cleared = torch.as_tensor(d["cleared"].astype(np.int64))
+    rating = torch.as_tensor(d["rating"].astype(np.float32))
+    d0 = torch.as_tensor(d["depth0"])
+    ar = torch.arange(int(ncand.max()))
+    val = torch.as_tensor(is_val(d["seed"], val_frac))
+    tr_idx, va_idx = torch.nonzero(~val)[:, 0], torch.nonzero(val)[:, 0]
+
+    def gather(p):
+        mask = ar < ncand[p][:, None]
+        ci = (off[p][:, None] + ar)[mask]
+        cand_band = torch.as_tensor(band(level[p].repeat_interleave(ncand[p]).numpy()))
+        cells = M.unpack_boards(bits[ci]).reshape(len(ci), 200)
+        return mask, ci, cells, cand_band
+
+    def spread(x, mask):
+        out = torch.full(mask.shape, -torch.inf)
+        out[mask] = x
+        return out
+
+    torch.manual_seed(0)
+    model = NnueRollout(hidden)
+    opt = torch.optim.Adam(model.parameters(), lr=lr)
+    for _ in range(epochs):
+        for p in tr_idx[torch.randperm(len(tr_idx))].split(batch):
+            mask, ci, cells, cb = gather(p)
+            s = spread(model(cells, cleared[ci], cb), mask)
+            loss = listwise_kl(s, policy_target(spread(rating[ci], mask), mask, tau, floor), mask)
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+    export_nnue(model, out)
+    net = load_nnue(out)  # metrics of the exported policy
+    sc, r, d0s, ms = [], [], [], []
+    for p in va_idx.split(4096):
+        mask, ci, cells, _ = gather(p)
+        lv = level[p].repeat_interleave(ncand[p]).numpy()
+        s = nnue_scores(net, cells.numpy(), cleared[ci].numpy(), lv)
+        sc.append(spread(torch.as_tensor(s), mask))
+        r.append(spread(rating[ci], mask))
+        d0s.append(spread(d0[ci], mask))
+        ms.append(mask)
+    width = int(ncand.max())
+
+    def cat(xs, fill):
+        return torch.cat([nn.functional.pad(x, (0, width - x.shape[1]), value=fill) for x in xs])
+
+    sc, r, d0s, ms = cat(sc, -torch.inf), cat(r, -torch.inf), cat(d0s, -torch.inf), cat(ms, False)
+    res = {"weights": str(out), "kind": "nnue", "hidden": hidden, "chunks_per_dir": chunks,
+           "dirs": [str(x) for x in dirs], "epochs": epochs, "lr": lr, "tau": tau,
+           "val": {"positions": len(va_idx), **_metrics(sc.numpy(), r.numpy(), ms.numpy(), tau,
+                                                         floor)}}  # fmt: skip
+    has = ~torch.isnan(d0s).any(1).numpy()
+    if has.any():
+        a, b, m = sc.numpy()[has], r.numpy()[has], ms.numpy()[has]
+        res["val"]["positions_with_depth0"] = int(has.sum())
+        res["val"]["nnue_on_those"] = _metrics(a, b, m, tau, floor)
+        res["val"]["stackrabbit_depth0_on_those"] = _metrics(d0s.numpy()[has], b, m, tau, floor)
+    res["seconds"] = round(time.monotonic() - t0, 1)
+    Path(str(out) + ".json").write_text(json.dumps(res, indent=1) + "\n")
+    return res
+
+
 def _subset(dirs: list[Path], chunks: int) -> dict:
     """The first `chunks` chunks of each packed dir: the arrays needed here. `depth0` is NaN
     for chunks packed without it."""
@@ -143,7 +268,11 @@ def _subset(dirs: list[Path], chunks: int) -> dict:
     for p in paths:
         with np.load(p) as z:
             n = int(z["ncand"].sum())
-            d0.append(z["depth0"].astype(np.float32) if "depth0" in z.files else np.full(n, np.nan))
+            d0.append(
+                z["depth0"].astype(np.float32)
+                if "depth0" in z.files
+                else np.full(n, np.nan, np.float32)
+            )
     d["depth0"] = np.concatenate(d0)
     return d
 
@@ -421,16 +550,22 @@ class OwnSearch:
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    t = sub.add_parser("train-rollout", help="fit rollout (A) and export it")
+    t = sub.add_parser("train-rollout", help="fit rollout (A) or (B) and export it")
     t.add_argument("out", type=Path)
     t.add_argument("--packed", type=Path, action="append", required=True)
+    t.add_argument("--kind", choices=("linear", "nnue"), default="linear")
     t.add_argument("--chunks", type=int, default=4, help="first N chunks of each packed dir")
-    t.add_argument("--steps", type=int, default=400)
-    t.add_argument("--lr", type=float, default=0.05)
+    t.add_argument("--steps", type=int, default=400, help="linear: full-batch Adam steps")
+    t.add_argument("--epochs", type=int, default=3, help="nnue: minibatch epochs")
+    t.add_argument("--hidden", type=int, default=32, help="nnue: hidden units")
+    t.add_argument("--lr", type=float, help="default 0.05 (linear), 3e-3 (nnue)")
     t.add_argument("--threads", type=int, default=4)
     a = ap.parse_args(argv)
     torch.set_num_threads(a.threads)
-    res = train_rollout(a.packed, a.out, a.chunks, a.steps, a.lr)
+    if a.kind == "nnue":
+        res = train_nnue(a.packed, a.out, a.chunks, a.epochs, a.hidden, lr=a.lr or 3e-3)
+    else:
+        res = train_rollout(a.packed, a.out, a.chunks, a.steps, a.lr or 0.05)
     print(json.dumps(res, indent=1))
 
 

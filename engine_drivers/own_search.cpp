@@ -23,6 +23,9 @@
 // definitions) + W[band][9 + lines cleared], band = 0 below level 19, 1 for 19-28, 2 from 29;
 // the playout plays the argmax (first wins a tie). Weights file: "own-rollout linear 1" then
 // 3 x 14 floats.
+// Rollout (B), nnue: b2 + w2 . relu(b1 + W1 [200 afterstate cells, lines cleared one-hot, band
+// one-hot]). Weights file: "own-rollout nnue 1", hidden size H, then 208 rows of H (W1), b1, w2,
+// b2 (stackkit_net.own_search.export_nnue).
 //
 // A playout runs its full length (leaf) or until a piece has no legal placement (StackRabbit's
 // deathCoef of the root mode). Rewards are getLineClearFactor with the root weights, as in the
@@ -56,20 +59,61 @@
 #include <sstream>
 #include <string>
 
-static float W[3][14];
+enum Kind { NONE_KIND, LINEAR, NNUE };
+static Kind kind = NONE_KIND;
 static bool haveWeights = false;
+static float W[3][14];                   // linear
+static const int NNUE_IN = 200 + 5 + 3;  // cells (row-major, row 0 = top), cleared, band
+static int H = 0;                        // nnue hidden size
+static std::vector<float> N1, B1, W2;    // [NNUE_IN][H], [H], [H]
+static float B2 = 0;
+
+static bool readFloats(std::ifstream &f, std::vector<float> &v, size_t n) {
+  v.resize(n);
+  for (float &x : v)
+    if (!(f >> x))
+      return false;
+  return true;
+}
 
 static bool loadWeights(const char *path) {
   std::ifstream f(path);
   std::string a, b;
   int version = 0;
-  if (!(f >> a >> b >> version) || a != "own-rollout" || b != "linear" || version != 1)
+  if (!(f >> a >> b >> version) || a != "own-rollout" || version != 1)
     return false;
-  for (auto &band : W)
-    for (float &w : band)
-      if (!(f >> w))
-        return false;
-  return true;
+  if (b == "linear") {
+    kind = LINEAR;
+    for (auto &band : W)
+      for (float &w : band)
+        if (!(f >> w))
+          return false;
+    return true;
+  }
+  if (b == "nnue") {
+    kind = NNUE;
+    return (f >> H) && H > 0 && H <= 1024 && readFloats(f, N1, (size_t)NNUE_IN * H)
+           && readFloats(f, B1, H) && readFloats(f, W2, H) && (f >> B2);
+  }
+  return false;
+}
+
+// Rollout (B): b2 + w2 . relu(b1 + sum of first-layer rows of the filled cells, cleared, band).
+// ponytail: the first layer is recomputed per afterstate (~cells x H adds); an incremental
+// update from the parent board is the upgrade if this dominates the playout time.
+static float nnueScore(const unsigned after[20], int cleared, int band, float *h) {
+  for (int j = 0; j < H; j++)
+    h[j] = B1[j] + N1[(size_t)(200 + cleared) * H + j] + N1[(size_t)(205 + band) * H + j];
+  for (int r = 0; r < 20; r++)
+    for (unsigned x = after[r]; x; x &= x - 1) {
+      const float *row = &N1[(size_t)(r * 10 + 9 - __builtin_ctz(x)) * H];
+      for (int j = 0; j < H; j++)
+        h[j] += row[j];
+    }
+  float s = B2;
+  for (int j = 0; j < H; j++)
+    s += (h[j] > 0 ? h[j] : 0) * W2[j];
+  return s;
 }
 
 static int popcount(unsigned x) { return __builtin_popcount(x); }
@@ -151,10 +195,12 @@ static void pieceRows(const Piece *piece, const LockPlacement &p, unsigned out[4
     out[k] = SHIFTBY(piece->rowsByRotation[p.rotationIndex][k], p.x) & FULL_ROW;
 }
 
-// The linear rollout's argmax over the placements.
-static LockPlacement pickLinear(const GameState &state, const Piece *piece,
-                                const std::vector<LockPlacement> &placements, long long &scored) {
-  const float *w = W[(state.level >= 19) + (state.level >= 29)];
+// The learned rollout's argmax over the placements (linear or nnue, from the weights file).
+static LockPlacement pickLearned(const GameState &state, const Piece *piece,
+                                 const std::vector<LockPlacement> &placements, long long &scored) {
+  const int band = (state.level >= 19) + (state.level >= 29);
+  const float *w = W[band];
+  std::vector<float> h(H);
   unsigned before[20], after[20], piece4[4];
   unsigned int board[20];
   rows20(state.board, before);
@@ -163,12 +209,17 @@ static LockPlacement pickLinear(const GameState &state, const Piece *piece,
   for (size_t i = 0; i < placements.size(); i++) {
     const int cleared = getNewBoardAndLinesCleared(state.board, placements[i], board);
     rows20(board, after);
-    pieceRows(piece, placements[i], piece4);
-    float f[9];
-    dtFeatures(before, after, piece4, placements[i].y, f);
-    float s = w[9 + cleared];
-    for (int k = 0; k < 9; k++)
-      s += w[k] * f[k];
+    float s;
+    if (kind == NNUE) {
+      s = nnueScore(after, cleared, band, h.data());
+    } else {
+      pieceRows(piece, placements[i], piece4);
+      float f[9];
+      dtFeatures(before, after, piece4, placements[i].y, f);
+      s = w[9 + cleared];
+      for (int k = 0; k < 9; k++)
+        s += w[k] * f[k];
+    }
     if (i == 0 || s > best) {
       best = s;
       bestI = i;
@@ -230,7 +281,7 @@ static void playout(GameState state, const Search &S, const int *seq, int length
       best = pickLockPlacement(state, ctx, placements);
       out.scored += (long long)placements.size();
     } else {
-      best = pickLinear(state, piece, placements, out.scored);
+      best = pickLearned(state, piece, placements, out.scored);
     }
     GameState next = advanceGameState(state, best, ctx);
     if (i == length - 1) {

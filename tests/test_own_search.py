@@ -14,10 +14,14 @@ from stackkit_net.nn.search import TRANSITION
 from stackkit_net.own_search import (
     Driver,
     LinearRollout,
+    NnueRollout,
     OwnSearch,
     board_string,
+    export_nnue,
     export_rollout,
+    load_nnue,
     load_rollout,
+    nnue_scores,
     position_seed,
     rollout_scores,
     sample_sequences,
@@ -174,14 +178,39 @@ def random_weights(path, seed):
     return load_rollout(path)
 
 
+def random_nnue(path, seed, hidden=8):
+    torch.manual_seed(seed)
+    m = NnueRollout(hidden)
+    export_nnue(m, path)
+    return m, load_nnue(path)
+
+
+def test_nnue_export_round_trip(tmp_path):
+    m, net = random_nnue(tmp_path / "b.txt", 0)
+    g = torch.Generator().manual_seed(1)
+    board = (torch.rand(30, 200, generator=g) < 0.4).float()
+    cleared = torch.randint(0, 5, (30,), generator=g)
+    for level in (18, 19, 29):
+        bands = torch.full((30,), (level >= 19) + (level >= 29))
+        ref = m(board, cleared, bands).detach().numpy()
+        got = nnue_scores(net, board.numpy(), cleared.numpy(), level)
+        assert np.allclose(got, ref, atol=1e-4)
+    with pytest.raises(ValueError):
+        load_rollout(tmp_path / "b.txt")  # a linear loader refuses an nnue file
+
+
 @pytest.mark.engine
-def test_linear_rollout_matches_python_features(tmp_path):
+@pytest.mark.parametrize("kind", ["linear", "nnue"])
+def test_learned_rollout_matches_python(tmp_path, kind):
     """A playout of length 1: the C++ rollout's move is the argmax of the same weights on
-    Python's D-T features (pack.dt_features) of the same candidates."""
+    Python's inputs of the same candidates (pack.dt_features for linear, cells for nnue)."""
     p = positions(3)[2]
     checked = 0
     for seed in range(3):
-        w = random_weights(tmp_path / f"w{seed}.txt", seed)
+        if kind == "linear":
+            w = random_weights(tmp_path / f"w{seed}.txt", seed)
+        else:
+            _, net = random_nnue(tmp_path / f"w{seed}.txt", seed)
         seqs = sample_sequences(p["next_piece"], 8, 2, seed)
         d = Driver(tmp_path / f"w{seed}.txt")
         try:
@@ -200,8 +229,15 @@ def test_linear_rollout_matches_python_features(tmp_path):
                 board = board_string(rows[i, :20])
                 cands = af(board, meta[i, 0], meta[i, 1], int(seqs[i, 0]), p["timeline"])
                 c = candidates({"board": board}, cands)
-                sc = rollout_scores(w, c["dt"], c["cleared"].astype(np.int64), meta[i, 0])
-                assert cands[int(np.argmax(sc))][2] == rows[i, 20:40].tolist()
+                cl = c["cleared"].astype(np.int64)
+                if kind == "linear":
+                    sc = rollout_scores(w, c["dt"], cl, meta[i, 0])
+                    assert cands[int(np.argmax(sc))][2] == rows[i, 20:40].tolist()
+                else:  # float sums differ in order: the chosen one is best up to rounding
+                    sc = nnue_scores(net, np.unpackbits(c["bits"], axis=1), cl, meta[i, 0])
+                    got = max(s for s, x in zip(sc, cands, strict=True)
+                              if x[2] == rows[i, 20:40].tolist())  # fmt: skip
+                    assert got >= sc.max() - 1e-4
                 checked += 1
     assert checked == 24
 
