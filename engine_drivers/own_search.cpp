@@ -1,0 +1,466 @@
+// Derived from StackRabbit (c) Gregory Cannon, ISC licence.
+// https://github.com/GregoryCannon/StackRabbit
+//
+// Permission to use, copy, modify, and/or distribute this software for any purpose with or
+// without fee is hereby granted, provided that the above copyright notice and this permission
+// notice appear in all copies.
+//
+// THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS
+// SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE
+// AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+// WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT,
+// NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+// PERFORMANCE OF THIS SOFTWARE.
+//
+// own_search.cpp: the playouts of StackKit-Net's own search (stackkit_net/own_search.py). The
+// engine supplies only the rules: legal placements (fastMoveSearch, tap mode), line clears and
+// levels (advanceGameState). The caller supplies the pairs to search (from its policy network)
+// and the piece sequences (its own sampler); playout moves are chosen by a learned rollout
+// policy loaded from a weights file; the final board of every playout is emitted as a leaf for
+// the caller's value network, in hybrid_lookup's record format.
+//
+// Rollout (A), linear: score = W[band] . D-T features (stackkit_net.data.pack.dt_features, same
+// definitions) + W[band][9 + lines cleared], band = 0 below level 19, 1 for 19-28, 2 from 29;
+// the playout plays the argmax (first wins a tie). Weights file: "own-rollout linear 1" then
+// 3 x 14 floats.
+//
+// A playout runs its full length (leaf) or until a piece has no legal placement (StackRabbit's
+// deathCoef of the root mode). Rewards are getLineClearFactor with the root weights, as in the
+// hybrid: the rating scale the value head was trained on. Pair reward = first + second clear.
+//
+// Test switches (sanity golden against hybrid_lookup): PAIRS = "sr" takes StackRabbit's
+// shortlist (searchDepth2, sorted, repeat cap, breadth); ROLLOUT = "sr" plays pickLockPlacement
+// and leaves also carry StackRabbit's fastEval ("fe"); SEQS = "canonical" uses the canonical
+// batches. Unlike hybrid_lookup there is no killscreen early evaluation and no perfect-play mode.
+//
+// Usage: own_search [WEIGHTS]   (WEIGHTS needed for ROLLOUT = "w")
+// Reads one line per request: the 11 fields of label_batch's pipe string
+//   board|level|lines|cur|next|timeline|playouts|length|breadth|aggression|-1|
+// followed by PAIRS|ROLLOUT|SEQS|, where
+//   PAIRS   = "r,x,y,r,x,y;..." (first and second placement per pair) or "sr"
+//   ROLLOUT = "w" (weights file) or "sr"
+//   SEQS    = playouts x (length + 1) piece digits, row-major (the last piece of a row is the
+//             leaf's next piece), or "canonical"
+// Writes one JSON line: hybrid_lookup's fields ("order", "pairs", "n", "s", "reward", "fe",
+// "meta", "rows") plus "second" (second keys per pair), "scored" (placements scored by the
+// rollout policy), "playout_ms" and "ms". On a bad line: {"error":"..."}.
+//
+// Build (scripts/build_engine.py does this):
+//   g++ -O2 -std=c++17 -pthread -I<StackRabbit>/src own_search.cpp -o own_search
+
+#include "backend/main.cpp"
+#include <algorithm>
+#include <chrono>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <string>
+
+static float W[3][14];
+static bool haveWeights = false;
+
+static bool loadWeights(const char *path) {
+  std::ifstream f(path);
+  std::string a, b;
+  int version = 0;
+  if (!(f >> a >> b >> version) || a != "own-rollout" || b != "linear" || version != 1)
+    return false;
+  for (auto &band : W)
+    for (float &w : band)
+      if (!(f >> w))
+        return false;
+  return true;
+}
+
+static int popcount(unsigned x) { return __builtin_popcount(x); }
+
+// D-T features (pack.DT_NAMES order) of one placement: rows before, rows after clear, piece rows
+// from y; all 10-bit rows (bit 9 = column 0, row 0 = top).
+static void dtFeatures(const unsigned before[20], const unsigned after[20], const unsigned piece[4],
+                       int y, float out[9]) {
+  double cells = 0, weighted = 0;
+  int full = 0, fullCells = 0;
+  for (int k = 0; k < 4; k++) {
+    int r = y + k;
+    if (r < 0 || r >= 20)
+      continue;
+    int pc = popcount(piece[k]);
+    cells += pc;
+    weighted += (double)pc * r;
+    if (((before[r] | piece[k]) & FULL_ROW) == FULL_ROW) {
+      full++;
+      fullCells += pc;
+    }
+  }
+  int top = 0;
+  while (top < 20 && !after[top])
+    top++;
+  // Rows above top - 1 are empty with an empty row below: 2 row transitions each, nothing else.
+  const int r0 = top > 0 ? top - 1 : 0;
+  int rowTr = 2 * r0, colTr = 0, holes = 0, wells = 0, holeDepth = 0, holeRows = 0;
+  // Per-column counters as 5 bit planes (values up to 20): filled cells above, well run depth.
+  unsigned above[5] = {}, run[5] = {};
+  unsigned cover = 0;
+  for (int r = r0; r < 20; r++) {
+    const unsigned x = after[r];
+    const unsigned pad = (1u << 11) | (x << 1) | 1u;
+    rowTr += popcount((pad ^ (pad >> 1)) & 0x7FFu);
+    colTr += popcount(x ^ (r < 19 ? after[r + 1] : FULL_ROW));
+    const unsigned hole = ~x & cover & FULL_ROW;
+    if (hole) {
+      holes += popcount(hole);
+      holeRows++;
+      for (int k = 0; k < 5; k++)
+        holeDepth += popcount(hole & above[k]) << k;
+    }
+    for (unsigned k = 0, carry = x; k < 5 && carry; k++) { // above += x
+      const unsigned t = above[k] & carry;
+      above[k] ^= carry;
+      carry = t;
+    }
+    const unsigned well = ~x & ((x >> 1) | (1u << 9)) & (((x << 1) & FULL_ROW) | 1u);
+    for (unsigned k = 0, carry = FULL_ROW; k < 5; k++) { // run = well ? run + 1 : 0
+      const unsigned t = run[k] & carry;
+      run[k] = (run[k] ^ carry) & well;
+      carry = t;
+    }
+    if (well)
+      for (int k = 0; k < 5; k++)
+        wells += popcount(run[k]) << k;
+    cover |= x;
+  }
+  const int height = 20 - top;
+  out[0] = (float)(20 - weighted / (cells > 0 ? cells : 1));
+  out[1] = (float)(full * fullCells);
+  out[2] = (float)rowTr;
+  out[3] = (float)colTr;
+  out[4] = (float)holes;
+  out[5] = (float)wells;
+  out[6] = (float)holeDepth;
+  out[7] = (float)holeRows;
+  out[8] = (float)height;
+}
+
+static void rows20(const unsigned int *board, unsigned out[20]) {
+  for (int r = 0; r < 20; r++)
+    out[r] = board[r] & FULL_ROW;
+}
+
+static void pieceRows(const Piece *piece, const LockPlacement &p, unsigned out[4]) {
+  for (int k = 0; k < 4; k++)
+    out[k] = SHIFTBY(piece->rowsByRotation[p.rotationIndex][k], p.x) & FULL_ROW;
+}
+
+// The linear rollout's argmax over the placements.
+static LockPlacement pickLinear(const GameState &state, const Piece *piece,
+                                const std::vector<LockPlacement> &placements, long long &scored) {
+  const float *w = W[(state.level >= 19) + (state.level >= 29)];
+  unsigned before[20], after[20], piece4[4];
+  unsigned int board[20];
+  rows20(state.board, before);
+  float best = 0;
+  size_t bestI = 0;
+  for (size_t i = 0; i < placements.size(); i++) {
+    const int cleared = getNewBoardAndLinesCleared(state.board, placements[i], board);
+    rows20(board, after);
+    pieceRows(piece, placements[i], piece4);
+    float f[9];
+    dtFeatures(before, after, piece4, placements[i].y, f);
+    float s = w[9 + cleared];
+    for (int k = 0; k < 9; k++)
+      s += w[k] * f[k];
+    if (i == 0 || s > best) {
+      best = s;
+      bestI = i;
+    }
+  }
+  scored += (long long)placements.size();
+  return placements[bestI];
+}
+
+struct Out {
+  std::string s, reward, fe, meta, rows;
+  long long scored = 0;
+  double playoutMs = 0;
+};
+
+static void num(std::string &dst, float v) {
+  char buf[32];
+  snprintf(buf, sizeof(buf), "%.9g,", v);
+  dst += buf;
+}
+
+static void ints(std::string &dst, std::initializer_list<int> vs) {
+  for (int v : vs)
+    dst += std::to_string(v) + ",";
+}
+
+struct Search {
+  PieceRangeContext ranges[4];
+  EvalContext root;
+  AggressionLevel aggression;
+  bool srRollout;
+};
+
+static int rangeIndex(int level) { return isGravityDoubled(level) ? 0 : getGravity(level); }
+
+// One playout from `state` (after the pair) along `seq`; appends its fixed score or a leaf.
+static void playout(GameState state, const Search &S, const int *seq, int length, int nextPiece,
+                    Out &out) {
+  float totalReward = 0;
+  std::vector<LockPlacement> placements;
+  for (int i = 0; i < length; i++) {
+    EvalContext stepContext;
+    const EvalContext *ctx = &S.root;
+    const char *timeline = S.ranges[rangeIndex(state.level)].inputFrameTimeline;
+    if (S.srRollout) { // as hybrid_lookup's leafSequence
+      stepContext = getEvalContext(state, S.ranges, false, S.aggression);
+      ctx = &stepContext;
+      timeline = ctx->pieceRangeContext.inputFrameTimeline;
+    }
+    const Piece *piece = &PIECE_LIST[seq[i]];
+    placements.clear();
+    fastMoveSearch(state, piece, timeline, placements);
+    if (placements.empty()) {
+      num(out.s, ctx->weights.deathCoef);
+      return;
+    }
+    LockPlacement best;
+    if (S.srRollout) {
+      best = pickLockPlacement(state, ctx, placements);
+      out.scored += (long long)placements.size();
+    } else {
+      best = pickLinear(state, piece, placements, out.scored);
+    }
+    GameState next = advanceGameState(state, best, ctx);
+    if (i == length - 1) {
+      if (S.srRollout) {
+        EvalContext contextRaw = *ctx;
+        if (contextRaw.aiMode != S.root.aiMode) {
+          contextRaw.aiMode = S.root.aiMode;
+          contextRaw.weights = getWeights(S.root.aiMode, false, S.aggression);
+          contextRaw.shouldRewardLineClears = (S.root.aiMode == LINEOUT);
+          next = advanceGameState(state, best, &contextRaw);
+        }
+        num(out.fe, fastEval(state, next, best, &contextRaw));
+      }
+      out.s += "null,";
+      num(out.reward, totalReward);
+      ints(out.meta, {state.level, state.lines, nextPiece, next.lines - state.lines, best.y});
+      for (int r = 0; r < 20; r++)
+        ints(out.rows, {(int)(state.board[r] & FULL_ROW)});
+      for (int r = 0; r < 20; r++)
+        ints(out.rows, {(int)(next.board[r] & FULL_ROW)});
+      unsigned p4[4];
+      pieceRows(piece, best, p4);
+      for (unsigned p : p4)
+        ints(out.rows, {(int)p});
+      return;
+    }
+    totalReward += getLineClearFactor(next.lines - state.lines, S.root.weights,
+                                      S.root.shouldRewardLineClears, state.lines,
+                                      S.root.lineoutAt29);
+    state = next;
+  }
+}
+
+static std::string jsonList(std::string s) {
+  if (!s.empty())
+    s.pop_back();
+  return "[" + s + "]";
+}
+
+static bool findPlacement(const GameState &state, const Piece *piece, const char *timeline,
+                          int rot, int x, int y, LockPlacement &found) {
+  std::vector<LockPlacement> placements;
+  fastMoveSearch(state, piece, timeline, placements);
+  for (const LockPlacement &p : placements)
+    if (p.rotationIndex == rot && p.x == x && p.y == y) {
+      found = p;
+      return true;
+    }
+  return false;
+}
+
+static std::string key(int rot, int x, int y) {
+  return std::to_string(rot) + "|" + std::to_string(x) + "|" + std::to_string(y);
+}
+
+struct Pair {
+  std::string first, second;
+  float reward;
+  bool played;
+  GameState state;
+};
+
+static std::string run(const std::string &line) {
+  std::vector<std::string> f;
+  std::stringstream ss(line.size() > 201 ? line.substr(201) : "");
+  for (std::string x; std::getline(ss, x, '|');)
+    f.push_back(x);
+  bool ok = line.size() > 201 && line[200] == '|' && f.size() == 13
+            && line.find_first_not_of("01") == 200 && f[2].size() == 1 && f[3].size() == 1
+            && f[2][0] >= '0' && f[2][0] <= '6' && f[3][0] >= '0' && f[3][0] <= '6'
+            && !f[4].empty() && f[4].find_first_not_of("X.") == std::string::npos
+            && f[9] == "-1" && (f[11] == "w" || f[11] == "sr");
+  if (!ok)
+    return "{\"error\":\"expected board|level|lines|cur|next|timeline|playouts|length|breadth|"
+           "aggression|-1|PAIRS|w or sr|SEQS|\"}";
+  if (f[11] == "w" && !haveWeights)
+    return "{\"error\":\"rollout w needs a weights file argument\"}";
+  const int level = std::stoi(f[0]), lines = std::stoi(f[1]);
+  const int playoutCount = std::stoi(f[5]), length = std::stoi(f[6]), breadth = std::stoi(f[7]);
+  Search S;
+  S.aggression = f[8] == "safe"    ? SAFE
+                 : f[8] == "aggro" ? AGGRO
+                 : f[8] == "hyper" ? HYPER
+                                   : (AggressionLevel)-1;
+  S.srRollout = f[11] == "sr";
+  if (S.aggression == (AggressionLevel)-1 || playoutCount <= 0 || breadth <= 0 || length <= 0
+      || length >= SEQUENCE_LENGTH)
+    return "{\"error\":\"needs playouts, 0 < length < " + std::to_string(SEQUENCE_LENGTH)
+           + ", breadth > 0 and safe/aggro/hyper\"}";
+  const Piece *cur = &PIECE_LIST[f[2][0] - '0'], *next = &PIECE_LIST[f[3][0] - '0'];
+
+  // State and contexts as mainProcess sets them up (tap mode).
+  GameState state = {{}, {}, 0, 0, lines, level};
+  encodeBoard(line.c_str(), state.board);
+  getSurfaceArray(state.board, state.surfaceArray);
+  std::pair<int, float> holes = updateSurfaceAndHoles(state.surfaceArray, state.board, 9, false);
+  state.numTrueHoles = holes.first;
+  state.numPartialHoles = holes.second;
+  const char *tl = f[4].c_str();
+  S.ranges[0] = getPieceRangeContext(tl, 1, true);
+  S.ranges[1] = getPieceRangeContext(tl, 1, false);
+  S.ranges[2] = getPieceRangeContext(tl, 2, false);
+  S.ranges[3] = getPieceRangeContext(tl, 3, false);
+  S.root = getEvalContext(state, S.ranges, false, S.aggression);
+  holes = updateSurfaceAndHoles(state.surfaceArray, state.board,
+                                S.root.countWellHoles ? -1 : S.root.wellColumn,
+                                S.root.aiMode == DIG);
+  state.numTrueHoles = holes.first;
+  state.numPartialHoles = holes.second;
+  const char *rootTimeline = S.root.pieceRangeContext.inputFrameTimeline;
+
+  // Pairs.
+  std::vector<Pair> pairs;
+  std::vector<std::string> order;
+  if (f[10] == "sr") { // StackRabbit's shortlist, as hybrid_lookup
+    std::vector<Possibility> possibilities;
+    searchDepth2(state, cur, next, -1, -1, rootTimeline, &S.root, possibilities);
+    std::unordered_map<std::string, float> lockValueMap; // its iteration order is "order"
+    std::unordered_map<std::string, int> repeats;
+    int played = 0;
+    for (const Possibility *p : sortPossibilitiesDesc(possibilities)) {
+      const std::string k = encodeLockPosition(p->firstPlacement);
+      const bool play = played < breadth && repeats[k] < LOCK_POSITION_REPEAT_CAP;
+      repeats[k] += 1;
+      if (lockValueMap.count(k) == 0)
+        lockValueMap[k] = 0;
+      played += play;
+      pairs.push_back({k, encodeLockPosition(p->secondPlacement),
+                       play ? p->immediateReward : S.root.weights.deathCoef, play,
+                       p->resultingState});
+    }
+    for (const auto &kv : lockValueMap)
+      order.push_back(kv.first);
+  } else {
+    std::stringstream ps(f[10]);
+    for (std::string item; std::getline(ps, item, ';');) {
+      int v[6];
+      if (sscanf(item.c_str(), "%d,%d,%d,%d,%d,%d", v, v + 1, v + 2, v + 3, v + 4, v + 5) != 6)
+        return "{\"error\":\"bad pair " + item + "\"}";
+      LockPlacement p1, p2;
+      if (!findPlacement(state, cur, rootTimeline, v[0], v[1], v[2], p1))
+        return "{\"error\":\"illegal first placement " + item + "\"}";
+      const GameState s1 = advanceGameState(state, p1, &S.root);
+      if (!findPlacement(s1, next, rootTimeline, v[3], v[4], v[5], p2))
+        return "{\"error\":\"illegal second placement " + item + "\"}";
+      const GameState s2 = advanceGameState(s1, p2, &S.root);
+      const float reward =
+          getLineClearFactor(s1.lines - state.lines, S.root.weights,
+                             S.root.shouldRewardLineClears, state.lines, S.root.lineoutAt29)
+          + getLineClearFactor(s2.lines - s1.lines, S.root.weights,
+                               S.root.shouldRewardLineClears, s1.lines, S.root.lineoutAt29);
+      const std::string k = key(v[0], v[1], v[2]);
+      if (std::find(order.begin(), order.end(), k) == order.end())
+        order.push_back(k);
+      pairs.push_back({k, key(v[3], v[4], v[5]), reward, true, s2});
+    }
+  }
+
+  // Sequences.
+  const int *sequences;
+  int n, stride;
+  std::vector<int> given;
+  if (f[12] == "canonical") { // getPlayoutScore's choice, as hybrid_lookup
+    n = std::min(playoutCount, CANONICAL_SEQUENCE_BATCH_SIZE);
+    const bool exhaustive = (n == 7 && length == 1) || (n == 49 && length == 2)
+                            || (n == 343 && length == 3) || (n == 2401 && length == 4);
+    stride = exhaustive ? EXHAUSTIVE_SEQUENCE_LENGTH : SEQUENCE_LENGTH;
+    sequences =
+        exhaustive ? exhaustivePieceSequences : canonicalPieceSequencesForLastPiece[next->index];
+  } else {
+    n = playoutCount;
+    stride = length + 1;
+    if ((long long)f[12].size() != (long long)n * stride
+        || f[12].find_first_not_of("0123456") != std::string::npos)
+      return "{\"error\":\"SEQS must be playouts x (length + 1) digits 0-6\"}";
+    for (char c : f[12])
+      given.push_back(c - '0');
+    sequences = given.data();
+  }
+
+  Out out;
+  std::string pairJson, secondJson;
+  const auto t0 = std::chrono::steady_clock::now();
+  for (const Pair &p : pairs) {
+    pairJson += "[\"" + p.first + "\",";
+    num(pairJson, p.reward);
+    pairJson += p.played ? "1]," : "0],";
+    secondJson += "\"" + p.second + "\",";
+    if (!p.played)
+      continue;
+    for (int i = 0; i < n; i++) {
+      const int *seq = sequences + i * stride;
+      playout(p.state, S, seq, length, length < stride ? seq[length] : -1, out);
+    }
+  }
+  out.playoutMs =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  std::string orderJson;
+  for (const std::string &k : order)
+    orderJson += "\"" + k + "\",";
+  char tail[96];
+  snprintf(tail, sizeof(tail), ",\"scored\":%lld,\"playout_ms\":%.3f", out.scored, out.playoutMs);
+  return "{\"order\":" + jsonList(orderJson) + ",\"pairs\":" + jsonList(pairJson)
+         + ",\"second\":" + jsonList(secondJson) + ",\"n\":" + std::to_string(n)
+         + ",\"s\":" + jsonList(out.s) + ",\"reward\":" + jsonList(out.reward)
+         + ",\"fe\":" + jsonList(out.fe) + ",\"meta\":" + jsonList(out.meta)
+         + ",\"rows\":" + jsonList(out.rows) + tail;
+}
+
+int main(int argc, char **argv) {
+  if (argc > 1 && !(haveWeights = loadWeights(argv[1]))) {
+    std::cerr << "own_search: cannot read linear rollout weights from " << argv[1] << std::endl;
+    return 2;
+  }
+  std::string line;
+  while (std::getline(std::cin, line)) {
+    if (!line.empty() && line.back() == '\r')
+      line.pop_back();
+    if (line.empty())
+      continue;
+    auto t0 = std::chrono::steady_clock::now();
+    std::string result = run(line);
+    if (result.rfind("{\"error\"", 0) != 0) {
+      char ms[48];
+      snprintf(ms, sizeof(ms), ",\"ms\":%.3f}",
+               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                   .count());
+      result += ms;
+    }
+    std::cout << result << std::endl;
+  }
+  return 0;
+}

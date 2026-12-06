@@ -2,7 +2,7 @@
 
 Engine dir: $STACKKIT_ENGINE_DIR, else <repo>/.engine. Builds into <engine>/build/:
 live_game_server, speed_benchmark, generate_oracle, label_batch, afterstates, teacher_game,
-student_game, oracle_reseed and hybrid_lookup (from engine_drivers/), then writes
+student_game, oracle_reseed, hybrid_lookup and own_search (from engine_drivers/), then writes
 build/stackkit_stamp.txt with the commit.
 
 Usage: uv run python scripts/build_engine.py [target ...]   (default: all targets)
@@ -80,6 +80,7 @@ def main():
         "student_game": [f"-I{root / 'src'}", REPO / "engine_drivers/student_game.cpp"],
         "oracle_reseed": [f"-I{root / 'src'}", REPO / "engine_drivers/oracle_reseed.cpp"],
         "hybrid_lookup": [f"-I{root / 'src'}", REPO / "engine_drivers/hybrid_lookup.cpp"],
+        "own_search": [f"-I{root / 'src'}", REPO / "engine_drivers/own_search.cpp"],
         "teacher_game": [
             f"-I{root / 'src'}",
             f'-DENGINE_COMMIT="{ENGINE_COMMIT}"',

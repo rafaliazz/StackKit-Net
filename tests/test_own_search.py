@@ -1,0 +1,236 @@
+import json
+from collections import Counter
+
+import numpy as np
+import pytest
+import torch
+
+from stackkit_net import engine
+from stackkit_net.data.pack import candidates, cells
+from stackkit_net.engine import decode_board
+from stackkit_net.hybrid import HybridLookup, aggregate
+from stackkit_net.nn import model as M
+from stackkit_net.nn.search import TRANSITION
+from stackkit_net.own_search import (
+    Driver,
+    LinearRollout,
+    OwnSearch,
+    board_string,
+    export_rollout,
+    load_rollout,
+    position_seed,
+    rollout_scores,
+    sample_sequences,
+    select_pairs,
+)
+
+
+def test_select_pairs_cap_and_breadth():
+    joint = [(-0.1 * i, "a", f"a{i}") for i in range(6)] + [
+        (-1.0 - i, "b", f"b{i}") for i in range(6)
+    ]
+    out = select_pairs(joint, breadth=5, cap=3)
+    assert [x[1:] for x in out] == [("a", "a0"), ("a", "a1"), ("a", "a2"), ("b", "b0"), ("b", "b1")]
+    assert len(select_pairs(joint, breadth=12, cap=3)) == 6
+
+
+def test_sampler_matches_transition_table():
+    n = 40_000
+    for nxt in range(7):
+        s = sample_sequences(nxt, n, 3, seed=nxt)
+        first = np.bincount(s[:, 0], minlength=7) / n
+        assert np.abs(first - TRANSITION[nxt]).max() < 0.012
+    s = sample_sequences(0, n, 7, seed=1)
+    pairs = Counter(zip(s[:, :-1].ravel().tolist(), s[:, 1:].ravel().tolist(), strict=True))
+    for a in range(7):
+        tot = sum(pairs[(a, b)] for b in range(7))
+        freq = np.array([pairs[(a, b)] for b in range(7)]) / tot
+        assert np.abs(freq - TRANSITION[a]).max() < 0.015
+
+
+def test_sampler_is_deterministic_per_position():
+    p = {"board": "0" * 200, "level": 18, "lines": 0, "cur_piece": 1, "next_piece": 2,
+         "timeline": "X....."}  # fmt: skip
+    a = sample_sequences(2, 50, 7, position_seed(p))
+    assert (a == sample_sequences(2, 50, 7, position_seed(p))).all()
+    q = dict(p, board="0" * 199 + "1")
+    assert not (a == sample_sequences(2, 50, 7, position_seed(q))).all()
+    assert not (a == sample_sequences(2, 50, 7, position_seed(p, seed=1))).all()
+
+
+def test_rollout_export_round_trip(tmp_path):
+    torch.manual_seed(0)
+    g = torch.Generator().manual_seed(0)
+    m = LinearRollout(
+        torch.rand(9, generator=g).tolist(), (torch.rand(9, generator=g) + 0.5).tolist()
+    )
+    with torch.no_grad():
+        m.w.normal_(generator=g)
+        m.c.normal_(generator=g)
+    export_rollout(m.raw(), tmp_path / "w.txt")
+    w = load_rollout(tmp_path / "w.txt")
+    assert w.shape == (3, 14)
+    dt = torch.rand(40, 9, generator=g) * 20
+    cleared = torch.randint(0, 5, (40,), generator=g)
+    for level in (18, 19, 29):
+        bands = torch.full((40,), (level >= 19) + (level >= 29))
+        ref = m(dt, cleared, bands).detach().numpy()
+        got = rollout_scores(w, dt.numpy(), cleared.numpy(), level)
+        # same scores up to one constant per band (normalization offset), so the same argmax
+        assert np.allclose(got - got[0], ref - ref[0], atol=1e-3)
+        assert got.argmax() == ref.argmax()
+    (tmp_path / "bad.txt").write_text("own-rollout nnue 1\n0\n")
+    with pytest.raises(ValueError):
+        load_rollout(tmp_path / "bad.txt")
+
+
+# --- engine tests ------------------------------------------------------------------------------
+
+
+def positions(n):  # as tests/test_hybrid.py
+    path = engine.engine_dir() / "src/benchmark/data/benchmark_positions.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()[1 : n + 1]]
+    return [
+        {"board": decode_board(p["board"]), "level": p["level"], "lines": p["lines"],
+         "cur_piece": p["curPiece"], "next_piece": p["nextPiece"],
+         "timeline": "X....." if i % 2 else "X..."}
+        for i, p in enumerate(rows)
+    ]  # fmt: skip
+
+
+def pipe(p, rest, n=400, length=6, breadth=12):
+    keys = ("board", "level", "lines", "cur_piece", "next_piece", "timeline")
+    return engine.encode_request(*(p[k] for k in keys), n, length, breadth) + rest
+
+
+def compare_playouts(ours, ref):
+    """Walk both records' playouts; -> number of playouts StackRabbit ended early (killscreen
+    transition), where our driver played on. Everything else must be identical."""
+    leaf_fields = (("reward", 1), ("fe", 1), ("meta", 5), ("rows", 44))
+    i = j = early = 0
+    for a, b in zip(ours["s"], ref["s"], strict=True):
+        if b is None:
+            assert a is None
+            for f, w in leaf_fields:
+                assert ours[f][i * w : (i + 1) * w] == ref[f][j * w : (j + 1) * w], f
+        elif a is not None:
+            assert a == b  # a death
+        else:
+            early += 1
+        i += a is None
+        j += b is None
+    return early
+
+
+@pytest.mark.engine
+def test_golden_against_hybrid_lookup_and_label_batch():
+    """With StackRabbit's shortlist, playout policy and canonical sequences switched in, the
+    driver reproduces hybrid_lookup's records (except playouts StackRabbit stops early at a
+    killscreen transition) and, where there are none, label_batch's ratings."""
+    ps = positions(30)
+    labels = engine.label_batch([pipe(p, "") for p in ps])
+    d = Driver()
+    exact = 0
+    try:
+        with HybridLookup() as hl:
+            for p, label in zip(ps, labels, strict=True):
+                ref = hl(pipe(p, ""))
+                ours = d(pipe(p, "sr|sr|canonical|"))
+                assert ours["order"] == ref["order"] and ours["pairs"] == ref["pairs"]
+                assert ours["n"] == ref["n"]
+                if compare_playouts(ours, ref) == 0:
+                    exact += 1
+                    fe = np.array(ours["fe"], dtype=np.float32)
+                    assert aggregate(ours, fe) == label["ratings"]
+    finally:
+        d.close()
+    assert exact >= 25  # the benchmark positions rarely reach a killscreen transition
+
+
+@pytest.mark.engine
+def test_explicit_pairs_round_trip():
+    """StackRabbit's shortlist fed back as explicit pairs gives the same playouts; the pair
+    reward drops only StackRabbit's duplicate-piece tiebreak (compared when cur != next)."""
+    d = Driver()
+    try:
+        for p in positions(6):
+            sr = d(pipe(p, "sr|sr|canonical|"))
+            played = [
+                (k, s, r) for (k, r, pl), s in zip(sr["pairs"], sr["second"], strict=True) if pl
+            ]
+            spec = ";".join(f"{k.replace('|', ',')},{s.replace('|', ',')}" for k, s, _ in played)
+            ex = d(pipe(p, f"{spec}|sr|canonical|"))
+            assert [x[0] for x in ex["pairs"]] == [k for k, _, _ in played]
+            assert ex["s"] == sr["s"] and ex["rows"] == sr["rows"] and ex["fe"] == sr["fe"]
+            if p["cur_piece"] != p["next_piece"]:
+                assert [x[1] for x in ex["pairs"]] == [r for _, _, r in played]
+    finally:
+        d.close()
+
+
+def random_weights(path, seed):
+    w = np.random.default_rng(seed).normal(size=(3, 14)).astype(np.float32)
+    export_rollout(w, path)
+    return load_rollout(path)
+
+
+@pytest.mark.engine
+def test_linear_rollout_matches_python_features(tmp_path):
+    """A playout of length 1: the C++ rollout's move is the argmax of the same weights on
+    Python's D-T features (pack.dt_features) of the same candidates."""
+    p = positions(3)[2]
+    checked = 0
+    for seed in range(3):
+        w = random_weights(tmp_path / f"w{seed}.txt", seed)
+        seqs = sample_sequences(p["next_piece"], 8, 2, seed)
+        d = Driver(tmp_path / f"w{seed}.txt")
+        try:
+            sr = d(pipe(p, "sr|sr|canonical|", 8, 1))
+            first = next(i for i, x in enumerate(sr["pairs"]) if x[2])
+            k, s = sr["pairs"][first][0], sr["second"][first]
+            spec = f"{k.replace('|', ',')},{s.replace('|', ',')}"
+            rec = d(pipe(p, f"{spec}|w|{''.join(map(str, seqs.ravel()))}|", 8, 1))
+        finally:
+            d.close()
+        rows = np.array(rec["rows"]).reshape(-1, 44)
+        meta = np.array(rec["meta"]).reshape(-1, 5)
+        assert len(rows) == 8 and rec["scored"] > 0
+        with engine.Afterstates() as af:
+            for i in range(8):
+                board = board_string(rows[i, :20])
+                cands = af(board, meta[i, 0], meta[i, 1], int(seqs[i, 0]), p["timeline"])
+                c = candidates({"board": board}, cands)
+                sc = rollout_scores(w, c["dt"], c["cleared"].astype(np.int64), meta[i, 0])
+                assert cands[int(np.argmax(sc))][2] == rows[i, 20:40].tolist()
+                checked += 1
+    assert checked == 24
+
+
+@pytest.mark.engine
+def test_own_search_agent(tmp_path):
+    """Policy shortlist (cap, breadth), legal leaves, deterministic ratings, all keys legal."""
+    M.save(M.Net(channels=8, hidden=16), tmp_path / "net.pt")
+    random_weights(tmp_path / "w.txt", 0)
+    ag = OwnSearch(tmp_path / "net.pt", tmp_path / "w.txt", device="cpu", playouts=20)
+    try:
+        for p in positions(4):
+            r = ag(p)
+            rec = ag.last["rec"]
+            firsts = [x[0] for x in rec["pairs"]]
+            assert len(firsts) <= 12 and max(Counter(firsts).values()) <= 3
+            with engine.Afterstates() as af:
+                legal = {c[0] for c in af(p["board"], p["level"], p["lines"], p["cur_piece"],
+                                          p["timeline"])}  # fmt: skip
+            assert set(r) == legal
+            assert all(r[k] > -5000 for k in firsts) and np.isfinite(list(r.values())).all()
+            meta = np.array(rec["meta"]).reshape(-1, 5)
+            rows = np.array(rec["rows"]).reshape(-1, 44)
+            before, after, piece = rows[:, :20], rows[:, 20:40], rows[:, 40:]
+            filled = [cells(b).sum(axis=(1, 2)) for b in (before, after)]
+            assert (filled[1] == filled[0] + 4 - 10 * meta[:, 3]).all()
+            rows_y = np.clip(meta[:, 4, None] + np.arange(4), 0, 19)
+            assert not (np.take_along_axis(before, rows_y, 1) & piece).any()
+            assert r == ag(p)  # determinism (fixed seed per position)
+    finally:
+        ag.close()
+    assert ag.stats["moves"] == 8 and ag.stats["scored"] > 0
