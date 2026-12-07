@@ -41,6 +41,7 @@ from stackkit_net.own_search import (
 )
 
 BLUNDER = 15.0  # as bench.oracle
+REGRET_CAP = 100.0
 POS = ("seed", "level", "lines", "next", "tlen", "ncand")
 CAND = ("bits", "cleared", "rating", "dt")
 
@@ -167,10 +168,21 @@ def model_scores(model, cells, cleared, bands, batch=1 << 16):
                       for i in range(0, len(cells), batch)])  # fmt: skip
 
 
+def expected_regret(s, rating, mask, cap=REGRET_CAP):
+    """Mean over positions of sum_i softmax(s)_i * regret_i, regret = teacher's best rating minus
+    the candidate's (capped: a death costs no more than a bad blunder). The rollout's problem is
+    costly misses, which the KL weighs only through the target's tail."""
+    p = s.masked_fill(~mask, -torch.inf).softmax(1)
+    best = rating.masked_fill(~mask, -torch.inf).max(1, keepdim=True).values
+    regret = (best - rating).clamp(max=cap).masked_fill(~mask, 0)
+    return (p * regret).sum(1).mean()
+
+
 def train(model, dirs, cache: Path, epochs=4, alpha=1.0, temp=1.0, tau=4.9, lr=3e-3, batch=1024,
-          device="cpu", val_frac=0.05, log=print) -> None:  # fmt: skip
+          device="cpu", val_frac=0.05, log=print, regret_w=0.0) -> None:  # fmt: skip
     """Stream all chunks per epoch (shuffled order), minibatches of positions within a chunk,
-    validation positions left out; cosine learning-rate decay over all steps."""
+    validation positions left out; cosine learning-rate decay over all steps. Loss: listwise KL
+    to `target`, plus regret_w * expected_regret where the chunk has teacher ratings."""
     paths = chunk_paths(dirs)
     model.to(device)
     opt = torch.optim.Adam(model.parameters(), lr=lr)
@@ -183,7 +195,8 @@ def train(model, dirs, cache: Path, epochs=4, alpha=1.0, temp=1.0, tau=4.9, lr=3
         for p in rng.permutation(np.array(paths, dtype=object)):
             d = load_chunk(p, cache)
             keep = np.nonzero(~is_val(d["seed"], val_frac))[0]
-            a_chunk = 1.0 if np.isnan(d["rating"]).any() else alpha  # DAgger chunks: net only
+            rated = not np.isnan(d["rating"]).any()  # DAgger chunks: no teacher ratings
+            a_chunk = alpha if rated else 1.0  # (so the net's policy is their only target)
             use = ("bits", "cleared", "rating", "logits", "ncand", "off", "level", "next", "dt")
             g = {k: torch.as_tensor(np.ascontiguousarray(d[k])).to(device) for k in use}
             g["cleared"], g["ncand"] = g["cleared"].long(), g["ncand"].long()
@@ -199,6 +212,8 @@ def train(model, dirs, cache: Path, epochs=4, alpha=1.0, temp=1.0, tau=4.9, lr=3
                 tg = target(spread(g["rating"][ci], mask), spread(g["logits"][ci], mask), mask,
                             a_chunk, temp, tau)  # fmt: skip
                 loss = listwise_kl(s, tg, mask)
+                if regret_w and rated:
+                    loss = loss + regret_w * expected_regret(s, spread(g["rating"][ci], mask), mask)
                 opt.zero_grad()
                 loss.backward()
                 opt.step()
@@ -379,6 +394,7 @@ def main(argv=None) -> None:
     t.add_argument("--lr", type=float, default=3e-3)
     t.add_argument("--batch", type=int, default=1024)
     t.add_argument("--no-val", action="store_true", help="skip validation (use `table`)")
+    t.add_argument("--regret", type=float, default=0.0, help="weight of the expected-regret loss")
     g = sub.add_parser("dagger-collect")
     g.add_argument("out", type=Path)
     g.add_argument("--rollout", type=Path, required=True)
@@ -411,10 +427,23 @@ def main(argv=None) -> None:
             else Nnue2Rollout(a.hidden, a.h2, int(a.kind[-1]))
         )
         t0 = time.monotonic()
-        train(model, a.packed, a.cache, a.epochs, a.alpha, a.temp, a.tau, a.lr, a.batch, a.device)
+        train(
+            model,
+            a.packed,
+            a.cache,
+            a.epochs,
+            a.alpha,
+            a.temp,
+            a.tau,
+            a.lr,
+            a.batch,
+            a.device,
+            regret_w=a.regret,
+        )
         (export_nnue if a.kind == "nnue1" else export_nnue2)(model.cpu(), a.out)
         vs = None if a.no_val else val_set(a.packed, None)
-        res = {"kind": a.kind, "hidden": a.hidden, "h2": a.h2 if a.kind != "nnue1" else None,
+        res = {"kind": a.kind, "hidden": a.hidden, "regret": a.regret,
+               "h2": a.h2 if a.kind != "nnue1" else None,
                "epochs": a.epochs, "alpha": a.alpha,
                "temp": a.temp, "tau": a.tau, "lr": a.lr, "dirs": [str(x) for x in a.packed],
                "val": metrics(file_scores(a.out, vs), vs) if vs else None,

@@ -387,3 +387,13 @@ def test_gpu_lockstep_matches_cpp_rollout(tmp_path, h2):
             d.close()
     assert lock.timing["steps"] > 0 and gpu.max_diff < 1e-9 and gpu.flips == 0
     assert gpu32.max_diff < 1e-3
+
+
+def test_expected_regret():
+    from stackkit_net.rollout import expected_regret
+
+    s = torch.tensor([[0.0, 0.0, -torch.inf], [10.0, 0.0, 0.0]])
+    r = torch.tensor([[5.0, 1.0, 0.0], [-2000.0, 3.0, 3.0]])
+    mask = torch.tensor([[True, True, False], [True, True, True]])
+    # row 1: p = (.5, .5) over regrets (0, 4) -> 2; row 2: almost all mass on a death (capped 100)
+    assert expected_regret(s, r, mask).item() == pytest.approx((2 + 100 * (1 - 2e-4)) / 2, rel=1e-3)
