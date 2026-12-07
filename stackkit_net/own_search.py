@@ -160,6 +160,20 @@ def export_nnue(model: NnueRollout, path) -> None:
     Path(path).write_text(f"{NNUE_HEADER}\n{w1.shape[1]}\n{text}\n")
 
 
+def quantize_first_layer(w1: np.ndarray, b1: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
+    """The driver's int16 first layer: weights and bias times the largest power of two QS (at
+    most 4096) with every unit's worst case (|bias| + its 260 largest |weights|) times QS
+    <= 32000, rounded half up. -> (w1, b1) as the driver sees them (float32), QS."""
+    k = min(len(w1), 260)
+    a = np.sort(np.abs(w1.astype(np.float64)), axis=0)[::-1][:k]
+    worst = float((a.sum(0) + np.abs(b1.astype(np.float64))).max())
+    qs = 1.0
+    while qs < 4096 and qs * 2 * worst <= 32000:
+        qs *= 2
+    q = lambda x: (np.floor(x.astype(np.float64) * qs + 0.5) / qs).astype(np.float32)  # noqa: E731
+    return q(w1), q(b1), qs
+
+
 def load_nnue(path) -> dict:
     head, hidden, *rest = Path(path).read_text().splitlines()
     if head.strip() != NNUE_HEADER:
@@ -168,8 +182,9 @@ def load_nnue(path) -> dict:
     v = np.array([float(x) for r in rest for x in r.split()], dtype=np.float32)
     if v.size != NNUE_IN * h + 2 * h + 1:
         raise ValueError(f"{path}: expected {NNUE_IN * h + 2 * h + 1} weights, got {v.size}")
-    w1 = v[: NNUE_IN * h].reshape(NNUE_IN, h)
-    return {"w1": w1, "b1": v[NNUE_IN * h : NNUE_IN * h + h], "w2": v[-h - 1 : -1], "b2": v[-1]}
+    w1, b1, qs = quantize_first_layer(v[: NNUE_IN * h].reshape(NNUE_IN, h),
+                                      v[NNUE_IN * h : NNUE_IN * h + h])  # fmt: skip
+    return {"w1": w1, "b1": b1, "qs": qs, "w2": v[-h - 1 : -1], "b2": v[-1]}
 
 
 NNUE2_HEADER = "own-rollout nnue 2"
@@ -298,6 +313,7 @@ def load_nnue2(path) -> dict:
     if h2:
         net["w2"], net["b2"] = take(h2 * h1, (h2, h1)), take(h2)
     net["wo"], net["bo"] = take(h2 or h1), take(1)[0]
+    net["w1"], net["b1"], net["qs"] = quantize_first_layer(net["w1"], net["b1"])  # as the driver
     return net
 
 

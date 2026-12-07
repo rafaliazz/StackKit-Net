@@ -211,7 +211,7 @@ def test_nnue2_export_round_trip(tmp_path, h2, version):
         bands = torch.full((30,), (level >= 19) + (level >= 29))
         ref = m(board, cleared, bands, nxt, dt).detach().numpy()
         got = nnue2_scores(net, board.numpy(), cleared.numpy(), level, nxt.numpy(), dt.numpy())
-        assert np.allclose(got, ref, atol=1e-4)
+        assert np.allclose(got, ref, atol=2e-2)  # the driver's int16 first layer
     with pytest.raises(ValueError):
         load_nnue(tmp_path / "b2.txt")
 
@@ -233,7 +233,7 @@ def test_nnue_export_round_trip(tmp_path):
         bands = torch.full((30,), (level >= 19) + (level >= 29))
         ref = m(board, cleared, bands).detach().numpy()
         got = nnue_scores(net, board.numpy(), cleared.numpy(), level)
-        assert np.allclose(got, ref, atol=1e-4)
+        assert np.allclose(got, ref, atol=2e-2)  # the driver's int16 first layer
     with pytest.raises(ValueError):
         load_rollout(tmp_path / "b.txt")  # a linear loader refuses an nnue file
 

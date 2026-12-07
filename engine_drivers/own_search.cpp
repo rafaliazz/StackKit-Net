@@ -79,6 +79,12 @@ static int nnueVersion = 0, H = 0, H2 = 0;
 static int inCleared = 200, inBand = 205, inNext = -1;
 static const int IN_HEIGHT = 200, IN_HOLES = 410;
 static std::vector<float> N1, B1, W2T, B2V, WO; // [IN][H], [H], [H][H2], [H2], [H2 or H]
+// The first layer runs in int16 (16 lanes per AVX2 instruction): weights and bias times a power of
+// two QS, rounded; QS is the largest power of two that keeps every unit's worst case (bias + its
+// 260 largest weights) inside int16, so the accumulator never overflows.
+// stackkit_net.own_search.quantize_first_layer reproduces it exactly.
+static std::vector<int16_t> Q1, QB1;
+static float QINV = 1;
 // v3 (stackkit_net.own_search, owner-approved board descriptions): v2's cells, heights and holes,
 // plus neighbour height differences (9 x 17), well depth (10 x 9) and the placement's 9 D-T
 // features bucketed (width, count per feature), then cleared, band, next piece.
@@ -129,6 +135,30 @@ static bool loadWeights(const char *path) {
   }
   if (!readFloats(f, N1, (size_t)inputs * H) || !readFloats(f, B1, H))
     return false;
+  { // int16 first layer
+    const int K = std::min(inputs, 260);
+    double worst = 0;
+    std::vector<double> col(inputs);
+    for (int j = 0; j < H; j++) {
+      for (int i = 0; i < inputs; i++)
+        col[i] = std::fabs((double)N1[(size_t)i * H + j]);
+      std::partial_sort(col.begin(), col.begin() + K, col.end(), std::greater<double>());
+      double b = std::fabs((double)B1[j]);
+      for (int i = 0; i < K; i++)
+        b += col[i];
+      worst = std::max(worst, b);
+    }
+    double qs = 1;
+    while (qs < 4096 && qs * 2 * worst <= 32000)
+      qs *= 2;
+    QINV = (float)(1 / qs);
+    Q1.resize(N1.size());
+    QB1.resize(H);
+    for (size_t i = 0; i < N1.size(); i++)
+      Q1[i] = (int16_t)std::floor((double)N1[i] * qs + 0.5);
+    for (int j = 0; j < H; j++)
+      QB1[j] = (int16_t)std::floor((double)B1[j] * qs + 0.5);
+  }
   if (H2) { // file: W2 as H2 lines of H; stored transposed for the axpy loop
     std::vector<float> w2;
     if (!readFloats(f, w2, (size_t)H2 * H) || !readFloats(f, B2V, H2))
@@ -141,37 +171,37 @@ static bool loadWeights(const char *path) {
   return readFloats(f, WO, H2 ? H2 : H) && (f >> BO);
 }
 
-// Accumulator row updates, also compiled for AVX2 (8 floats per instruction) and picked at
-// runtime; same arithmetic (no FMA), so results match the SSE2 build.
-static void addRowSse(float *__restrict h, const float *__restrict row, int n) {
+// Accumulator row updates (int16), also compiled for AVX2 and picked at runtime.
+using Acc = int16_t;
+static void addRowSse(Acc *__restrict h, const Acc *__restrict row, int n) {
   for (int j = 0; j < n; j++)
     h[j] += row[j];
 }
-__attribute__((target("avx2"))) static void addRowAvx(float *__restrict h,
-                                                      const float *__restrict row, int n) {
+__attribute__((target("avx2"))) static void addRowAvx(Acc *__restrict h, const Acc *__restrict row,
+                                                      int n) {
   for (int j = 0; j < n; j++)
     h[j] += row[j];
 }
-static void subRowSse(float *__restrict h, const float *__restrict row, int n) {
+static void subRowSse(Acc *__restrict h, const Acc *__restrict row, int n) {
   for (int j = 0; j < n; j++)
     h[j] -= row[j];
 }
-__attribute__((target("avx2"))) static void subRowAvx(float *__restrict h,
-                                                      const float *__restrict row, int n) {
+__attribute__((target("avx2"))) static void subRowAvx(Acc *__restrict h, const Acc *__restrict row,
+                                                      int n) {
   for (int j = 0; j < n; j++)
     h[j] -= row[j];
 }
 static const bool AVX2 = __builtin_cpu_supports("avx2");
 
-static void addRow(float *h, int input) {
-  (AVX2 ? addRowAvx : addRowSse)(h, &N1[(size_t)input * H], H);
+static void addRow(Acc *h, int input) {
+  (AVX2 ? addRowAvx : addRowSse)(h, &Q1[(size_t)input * H], H);
 }
 
-static void subRow(float *h, int input) {
-  (AVX2 ? subRowAvx : subRowSse)(h, &N1[(size_t)input * H], H);
+static void subRow(Acc *h, int input) {
+  (AVX2 ? subRowAvx : subRowSse)(h, &Q1[(size_t)input * H], H);
 }
 
-static void addCells(float *h, int r, unsigned x) { // the filled cells of row r
+static void addCells(Acc *h, int r, unsigned x) { // the filled cells of row r
   for (; x; x &= x - 1)
     addRow(h, r * 10 + 9 - __builtin_ctz(x));
 }
@@ -193,9 +223,9 @@ static int heightInput(int c, int h) { return IN_HEIGHT + c * 21 + h; }
 static int holesInput(int c, int h, int f) { return IN_HOLES + c * 8 + std::min(h - f, 7); }
 
 // Accumulator of a whole board (everything but lines cleared).
-static void nnueBase(const unsigned board[20], int band, int next, float *h) {
+static void nnueBase(const unsigned board[20], int band, int next, Acc *h) {
   for (int j = 0; j < H; j++)
-    h[j] = B1[j];
+    h[j] = QB1[j];
   addRow(h, inBand + band);
   if (inNext >= 0 && next >= 0)
     addRow(h, inNext + next);
@@ -211,33 +241,41 @@ static void nnueBase(const unsigned board[20], int band, int next, float *h) {
   }
 }
 
-static void axpySse(float *__restrict z, float a, const float *__restrict w, int n) {
-  for (int k = 0; k < n; k++)
-    z[k] += a * w[k];
+// Middle layer z += sum over active units i of relu(h[i]) * W2T[i] (one call per placement).
+static void middleSse(float *__restrict z, const Acc *__restrict h, const float *__restrict w2t,
+                      int n, int m) {
+  for (int i = 0; i < n; i++) {
+    const float a = h[i] * QINV;
+    if (a <= 0)
+      continue;
+    const float *w = w2t + (size_t)i * m;
+    for (int k = 0; k < m; k++)
+      z[k] += a * w[k];
+  }
 }
-__attribute__((target("avx2"))) static void axpyAvx(float *__restrict z, float a,
-                                                    const float *__restrict w, int n) {
-  for (int k = 0; k < n; k++)
-    z[k] += a * w[k];
-}
-static void axpy(float *z, float a, const float *w, int n) {
-  (AVX2 ? axpyAvx : axpySse)(z, a, w, n);
+__attribute__((target("avx2"))) static void middleAvx(float *__restrict z,
+                                                      const Acc *__restrict h,
+                                                      const float *__restrict w2t, int n, int m) {
+  for (int i = 0; i < n; i++) {
+    const float a = h[i] * QINV;
+    if (a <= 0)
+      continue;
+    const float *w = w2t + (size_t)i * m;
+    for (int k = 0; k < m; k++)
+      z[k] += a * w[k];
+  }
 }
 
-static float nnueOut(const float *h, float *z) {
+static float nnueOut(const Acc *h, float *z) {
   float s = BO;
   if (!H2) {
     for (int j = 0; j < H; j++)
-      s += (h[j] > 0 ? h[j] : 0) * WO[j];
+      s += (h[j] > 0 ? h[j] * QINV : 0) * WO[j];
     return s;
   }
   for (int k = 0; k < H2; k++)
     z[k] = B2V[k];
-  for (int i = 0; i < H; i++) {
-    if (h[i] <= 0)
-      continue;
-    axpy(z, h[i], &W2T[(size_t)i * H2], H2);
-  }
+  (AVX2 ? middleAvx : middleSse)(z, h, W2T.data(), H, H2);
   for (int k = 0; k < H2; k++)
     s += (z[k] > 0 ? z[k] : 0) * WO[k];
   return s;
@@ -321,19 +359,23 @@ static void pieceRows(const Piece *piece, const LockPlacement &p, unsigned out[4
     out[k] = SHIFTBY(piece->rowsByRotation[p.rotationIndex][k], p.x) & FULL_ROW;
 }
 
-// v3 board and placement descriptions of an afterstate (all but the cells).
-static void addDescriptions3(float *h, const unsigned before[20], const unsigned after[20],
-                             const unsigned piece4[4], int y) {
-  int height[10], filled[10];
-  columnStats(after, height, filled);
+// v3 column descriptions: 10 heights, 10 hole counts, 9 neighbour differences, 10 well depths
+// (input indices, from per-column height and filled-cell counts).
+static const int N_DESC = 39;
+static void descIdx(const int height[10], const int filled[10], int out[N_DESC]) {
   for (int c = 0; c < 10; c++) {
-    addRow(h, heightInput(c, height[c]));
-    addRow(h, holesInput(c, height[c], filled[c]));
+    out[c] = heightInput(c, height[c]);
+    out[10 + c] = holesInput(c, height[c], filled[c]);
     const int l = c ? height[c - 1] : 20, r = c < 9 ? height[c + 1] : 20;
-    addRow(h, V3_WELL + c * 9 + std::max(0, std::min(std::min(l, r) - height[c], 8)));
+    out[29 + c] = V3_WELL + c * 9 + std::max(0, std::min(std::min(l, r) - height[c], 8));
     if (c < 9)
-      addRow(h, V3_DIFF + c * 17 + 8 + std::max(-8, std::min(height[c + 1] - height[c], 8)));
+      out[20 + c] = V3_DIFF + c * 17 + 8 + std::max(-8, std::min(height[c + 1] - height[c], 8));
   }
+}
+
+// v3 placement descriptions: the 9 D-T features of the placement, bucketed.
+static void addDtRows(Acc *h, const unsigned before[20], const unsigned after[20],
+                      const unsigned piece4[4], int y) {
   float f[9];
   dtFeatures(before, after, piece4, y, f);
   for (int k = 0, off = V3_DT; k < 9; off += DT_COUNT[k], k++) {
@@ -348,14 +390,21 @@ static LockPlacement pickLearned(const GameState &state, const Piece *piece, int
                                  const std::vector<LockPlacement> &placements, long long &scored) {
   const int band = (state.level >= 19) + (state.level >= 29);
   const float *w = W[band];
-  std::vector<float> h(H), base(H), z(H2);
+  std::vector<Acc> h(H), base(H);
+  std::vector<float> z(H2);
   unsigned before[20], after[20], piece4[4];
   unsigned int board[20];
   int height[10], filled[10];
   rows20(state.board, before);
+  int parentDesc[N_DESC], desc[N_DESC];
   if (kind == NNUE) {
     nnueBase(before, band, next, base.data());
     columnStats(before, height, filled);
+    if (nnueVersion == 3) { // the parent's column descriptions, swapped per placement below
+      descIdx(height, filled, parentDesc);
+      for (int k : parentDesc)
+        addRow(base.data(), k);
+    }
   }
   float best = 0;
   size_t bestI = 0;
@@ -366,6 +415,13 @@ static LockPlacement pickLearned(const GameState &state, const Piece *piece, int
       if (cleared) { // rows moved: from scratch
         rows20(board, after);
         nnueBase(after, band, next, h.data());
+        if (nnueVersion == 3) {
+          int ah[10], af[10];
+          columnStats(after, ah, af);
+          descIdx(ah, af, desc);
+          for (int k : desc)
+            addRow(h.data(), k);
+        }
       } else { // parent + the piece's cells (+ its columns' new height and holes)
         h = base;
         const int y = placements[i].y;
@@ -376,6 +432,23 @@ static LockPlacement pickLearned(const GameState &state, const Piece *piece, int
             addCells(h.data(), y + k, piece4[k]);
             cols |= piece4[k];
           }
+        if (nnueVersion == 3) { // new heights and fills of the touched columns
+          int nh[10], nf[10];
+          std::copy(height, height + 10, nh);
+          std::copy(filled, filled + 10, nf);
+          for (int k = 0; k < 4; k++)
+            for (unsigned x = (y + k >= 0 && y + k < 20) ? piece4[k] : 0; x; x &= x - 1) {
+              const int c = 9 - __builtin_ctz(x);
+              nf[c]++;
+              nh[c] = std::max(nh[c], 20 - (y + k));
+            }
+          descIdx(nh, nf, desc);
+          for (int k = 0; k < N_DESC; k++)
+            if (desc[k] != parentDesc[k]) {
+              subRow(h.data(), parentDesc[k]);
+              addRow(h.data(), desc[k]);
+            }
+        }
         if (nnueVersion == 2)
           for (unsigned x = cols; x; x &= x - 1) {
             const int c = 9 - __builtin_ctz(x), bit = 1 << (9 - c);
@@ -399,7 +472,7 @@ static LockPlacement pickLearned(const GameState &state, const Piece *piece, int
       if (nnueVersion == 3) {
         rows20(board, after);
         pieceRows(piece, placements[i], piece4);
-        addDescriptions3(h.data(), before, after, piece4, placements[i].y);
+        addDtRows(h.data(), before, after, piece4, placements[i].y);
       }
       addRow(h.data(), inCleared + cleared);
       s = nnueOut(h.data(), z.data());
