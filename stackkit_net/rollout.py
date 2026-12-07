@@ -86,6 +86,11 @@ class EnsTargets:
         return self.logp[a:b]
 
 
+def value_path(cache: Path, chunk: Path) -> Path:
+    """The network's value (rating scale) of every candidate of a chunk, beside its logits."""
+    return Path(cache) / f"{chunk.parent.name}__{chunk.stem}.value.npy"
+
+
 def cache_path(cache: Path, chunk: Path) -> Path:
     return Path(cache) / f"{chunk.parent.name}__{chunk.stem}.npy"
 
@@ -103,6 +108,12 @@ def load_chunk(path: Path, cache: Path | None = None) -> dict:
         d["logits"] = cache.get(path)
     elif cache is not None:
         d["logits"] = np.load(cache_path(cache, path))
+    d["value_rated"] = False
+    vdir = cache.fallback if isinstance(cache, EnsTargets) else cache
+    if vdir is not None and np.isnan(d["rating"]).all():  # DAgger chunk: the net's values
+        vp = value_path(vdir, path)
+        if vp.exists():
+            d["rating"], d["value_rated"] = np.load(vp), True
     d["off"] = np.concatenate([[0], np.cumsum(d["ncand"], dtype=np.int64)[:-1]])
     return d
 
@@ -121,7 +132,8 @@ def candidate_inputs(d: dict, ci: np.ndarray, pi: np.ndarray, device):
 
 @torch.inference_mode()
 def distill(ckpt, dirs, cache: Path, device: str, batch: int = 16384) -> None:
-    """Policy logits (float16) of the network for every candidate, one .npy per chunk."""
+    """Policy logits and values (float16) of the network for every candidate, one .npy each
+    per chunk (the values serve as teacher-free ratings of DAgger chunks: regret targets)."""
     net = M.load(ckpt, device)
     if net.config.get("depth0"):
         raise ValueError("needs a net without the depth-0 input")
@@ -132,11 +144,15 @@ def distill(ckpt, dirs, cache: Path, device: str, batch: int = 16384) -> None:
             continue
         d = load_chunk(p)
         pi = np.repeat(np.arange(len(d["ncand"])), d["ncand"])
-        logits = []
+        logits, values = [], []
         for i in range(0, len(pi), batch):
             ci = np.arange(i, min(i + batch, len(pi)))
-            lo, _, _ = net(*candidate_inputs(d, ci, pi[ci], device))
+            lo, vo, _ = net(*candidate_inputs(d, ci, pi[ci], device))
             logits.append(lo.float().cpu().numpy().astype(np.float16))
+            values.append(net.expected_value(vo).float().cpu().numpy().astype(np.float16))
+        vp = value_path(cache, p)
+        np.save(vp.with_suffix(".tmp.npy"), np.concatenate(values))
+        vp.with_suffix(".tmp.npy").replace(vp)
         tmp = out.with_suffix(".tmp.npy")
         np.save(tmp, np.concatenate(logits))
         tmp.replace(out)
@@ -195,8 +211,13 @@ def train(model, dirs, cache: Path, epochs=4, alpha=1.0, temp=1.0, tau=4.9, lr=3
         for p in rng.permutation(np.array(paths, dtype=object)):
             d = load_chunk(p, cache)
             keep = np.nonzero(~is_val(d["seed"], val_frac))[0]
-            rated = not np.isnan(d["rating"]).any()  # DAgger chunks: no teacher ratings
-            a_chunk = alpha if rated else 1.0  # (so the net's policy is their only target)
+            # DAgger chunks: no teacher ratings; the net's policy is their target, and the net's
+            # values (if cached) give their regret term
+            teacher = not d["value_rated"] and not np.isnan(d["rating"]).any()
+            rated = teacher or d["value_rated"]
+            a_chunk = alpha if teacher else 1.0
+            if not rated:
+                d["rating"] = np.zeros_like(d["rating"])  # unused, but NaN must not reach the GPU
             use = ("bits", "cleared", "rating", "logits", "ncand", "off", "level", "next", "dt")
             g = {k: torch.as_tensor(np.ascontiguousarray(d[k])).to(device) for k in use}
             g["cleared"], g["ncand"] = g["cleared"].long(), g["ncand"].long()
@@ -307,7 +328,8 @@ def table(vs: dict, files: dict, out: Path | None = None) -> dict:
 
 
 def dagger_collect(out: Path, rollout, records_dir: Path, roots: int, every: int = 4,
-                   playouts: int = 8, length: int = 6, seed: int = 0) -> dict:  # fmt: skip
+                   playouts: int = 8, length: int = 6, seed: int = 0, skip: int = 0,
+                   chunk: int = 20000) -> dict:  # fmt: skip
     """DAgger for the rollout: states the rollout itself visits inside own-search playouts.
 
     Roots: train-split positions (pack.is_val false, never a benchmark position) of a teacher
@@ -315,15 +337,37 @@ def dagger_collect(out: Path, rollout, records_dir: Path, roots: int, every: int
     plays StackRabbit's 12-pair shortlist (only where the playouts start; no network needed) with
     `rollout` on sampled sequences and logs the states of the first 8 playouts per pair; every
     `every`-th state is kept. Each kept state becomes a packed position (pack.py format, rating
-    NaN: labels come from the big network's policy, `distill`)."""
+    NaN: labels come from the big network's policy, `distill`), `chunk` positions per file.
+    `skip` passes over the first eligible roots (another round, other roots)."""
     from stackkit_net.data.generate import read_records
     from stackkit_net.data.pack import benchmark_keys, candidates, position_key
     from stackkit_net.engine import Afterstates, encode_request
     from stackkit_net.own_search import Driver, board_string, position_seed, sample_sequences
 
-    banned, kept = benchmark_keys(), 0
-    pos = {k: [] for k in ("seed", "move", "level", "lines", "cur", "next", "tlen", "ncand")}
+    banned, kept, seen, files, total = benchmark_keys(), 0, 0, 0, [0, 0]
+    keys = ("seed", "move", "level", "lines", "cur", "next", "tlen", "ncand")
+    pos = {k: [] for k in keys}
     cand = {"bits": [], "cleared": [], "dt": []}
+    Path(out).mkdir(parents=True, exist_ok=True)
+    types = dict(seed=np.int64, move=np.int32, level=np.uint8, lines=np.int16, cur=np.int8,
+                 next=np.int8, tlen=np.int8, ncand=np.uint8)  # fmt: skip
+
+    def flush():
+        nonlocal files
+        if not pos["ncand"]:
+            return
+        arrays = {k: np.array(v, dtype=types[k]) for k, v in pos.items()}
+        arrays |= {k: np.concatenate(v) for k, v in cand.items()}
+        arrays["dt"] = arrays["dt"].astype(np.float16)
+        arrays["rating"] = np.full(len(arrays["cleared"]), np.nan, np.float16)
+        arrays["round"] = np.zeros(len(arrays["ncand"]), np.uint8)
+        np.savez(Path(out) / f"chunk-{files:05d}.npz", **arrays)
+        files += 1
+        total[0] += len(arrays["ncand"])
+        total[1] += len(arrays["cleared"])
+        for v in (*pos.values(), *cand.values()):
+            v.clear()
+
     drv = Driver(rollout)
     try:
         with Afterstates() as af:
@@ -333,6 +377,9 @@ def dagger_collect(out: Path, rollout, records_dir: Path, roots: int, every: int
                 if not r["ratings"] or is_val(np.array([r["seed"]]))[0]:
                     continue
                 if position_key(r["board"], r["level"], r["curPiece"], r["nextPiece"]) in banned:
+                    continue
+                seen += 1
+                if seen <= skip:
                     continue
                 p = {"board": r["board"], "level": r["level"], "lines": r["lines"],
                      "cur_piece": r["curPiece"], "next_piece": r["nextPiece"],
@@ -358,19 +405,13 @@ def dagger_collect(out: Path, rollout, records_dir: Path, roots: int, every: int
                     for k in cand:
                         cand[k].append(c[k])
                 kept += 1
+                if len(pos["ncand"]) >= chunk:
+                    flush()
     finally:
         drv.close()
-    types = dict(seed=np.int64, move=np.int32, level=np.uint8, lines=np.int16, cur=np.int8,
-                 next=np.int8, tlen=np.int8, ncand=np.uint8)  # fmt: skip
-    arrays = {k: np.array(v, dtype=types[k]) for k, v in pos.items()}
-    arrays |= {k: np.concatenate(v) for k, v in cand.items()}
-    arrays["dt"] = arrays["dt"].astype(np.float16)
-    arrays["rating"] = np.full(len(arrays["cleared"]), np.nan, np.float16)
-    arrays["round"] = np.zeros(len(arrays["ncand"]), np.uint8)
-    Path(out).mkdir(parents=True, exist_ok=True)
-    np.savez(Path(out) / "chunk-00000.npz", **arrays)
-    res = {"roots": kept, "positions": len(arrays["ncand"]), "rollout": str(rollout),
-           "candidates": len(arrays["cleared"]), "every": every, "playouts": playouts,
+    flush()
+    res = {"roots": kept, "skip": skip, "positions": total[0], "rollout": str(rollout),
+           "candidates": total[1], "files": files, "every": every, "playouts": playouts,
            "length": length}  # fmt: skip
     (Path(out) / "dagger.json").write_text(json.dumps(res, indent=1) + "\n")
     return res
@@ -401,6 +442,7 @@ def main(argv=None) -> None:
     g.add_argument("--records", type=Path, required=True, help="teacher dataset dir (data/v1)")
     g.add_argument("--roots", type=int, default=300)
     g.add_argument("--every", type=int, default=4)
+    g.add_argument("--skip", type=int, default=0, help="pass over the first eligible roots")
     g.add_argument("--threads", type=int, default=1)
     b = sub.add_parser("table")
     b.add_argument("out", type=Path)
@@ -417,7 +459,8 @@ def main(argv=None) -> None:
     if a.cmd in ("train", "table") and a.ens:
         a.cache = EnsTargets(a.ens, a.packed, a.cache)
     if a.cmd == "dagger-collect":
-        print(json.dumps(dagger_collect(a.out, a.rollout, a.records, a.roots, a.every), indent=1))
+        res = dagger_collect(a.out, a.rollout, a.records, a.roots, a.every, skip=a.skip)
+        print(json.dumps(res, indent=1))
     elif a.cmd == "distill":
         distill(a.ckpt, a.packed, a.cache, a.device)
     elif a.cmd == "train":

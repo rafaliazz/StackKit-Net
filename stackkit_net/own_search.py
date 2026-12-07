@@ -622,8 +622,14 @@ class GpuRollout:
         self.max_diff = 0.0  # gpucheck: largest |GPU - driver| score difference seen
         self.flips = 0  # gpucheck: near-tie choices that differ from the driver's
 
+    CHUNK = 65536  # candidates per GPU pass: bounds device memory (a 4 GB card spills to host RAM)
+
     @torch.inference_mode()
     def scores(self, bits: np.ndarray, idx: np.ndarray) -> torch.Tensor:
+        return torch.cat([self._scores(bits[i : i + self.CHUNK], idx[i : i + self.CHUNK])
+                          for i in range(0, len(bits), self.CHUNK)])  # fmt: skip
+
+    def _scores(self, bits: np.ndarray, idx: np.ndarray) -> torch.Tensor:
         n = len(bits)
         b = torch.from_numpy(np.array(bits)).to(self.device)
         cells = ((b[:, :, None] >> self.shifts) & 1).reshape(n, 200)

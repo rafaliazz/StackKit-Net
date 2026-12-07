@@ -363,6 +363,7 @@ def test_gpu_lockstep_matches_cpp_rollout(tmp_path, h2):
     random_nnue2(tmp_path / "r.txt", 0, 32, h2, version=3)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     gpu = GpuRollout(tmp_path / "r.txt", dev, precision="fp64")
+    gpu.CHUNK = 37  # several GPU passes per step, as in big searches
     gpu32 = GpuRollout(tmp_path / "r.txt", dev)  # the fast default: float32 later layers
     cpp, lock, chk = (
         Driver(tmp_path / "r.txt"),
