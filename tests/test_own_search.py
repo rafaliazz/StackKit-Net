@@ -350,3 +350,40 @@ def test_wlog_emits_rollout_states(tmp_path):
     assert len(st) <= played * 8 * 3 and len(st) >= played * 8  # deaths end playouts early
     assert set(st[:, 2]) <= set(range(7)) and set(st[:, 3]) <= set(range(7))
     assert (st[:, 4:] < 1024).all() and (st[:, 4:] != 1023).all()  # no full rows left
+
+
+@pytest.mark.engine
+@pytest.mark.parametrize("h2", [0, 8])
+def test_gpu_lockstep_matches_cpp_rollout(tmp_path, h2):
+    """Lockstep with the network scored by GpuRollout (CUDA if present, else CPU torch) gives the
+    same records as the driver's own C++ rollout of the same file; gpucheck compares the scores
+    of every candidate (max abs difference recorded, argmax equality asserted)."""
+    from stackkit_net.own_search import GpuRollout
+
+    random_nnue2(tmp_path / "r.txt", 0, 32, h2, version=3)
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    gpu = GpuRollout(tmp_path / "r.txt", dev, precision="fp64")
+    gpu32 = GpuRollout(tmp_path / "r.txt", dev)  # the fast default: float32 later layers
+    cpp, lock, chk = (
+        Driver(tmp_path / "r.txt"),
+        Driver(None, gpu),
+        Driver(tmp_path / "r.txt", gpu),
+    )
+    chk32 = Driver(tmp_path / "r.txt", gpu32)
+    try:
+        for p in positions(3):
+            seqs = "".join(map(str, sample_sequences(p["next_piece"], 20, 7, 0).ravel()))
+            sr = cpp(pipe(p, "sr|sr|canonical|", 20, 6))
+            played = [(k, s) for (k, _, pl), s in zip(sr["pairs"], sr["second"], strict=True) if pl]
+            spec = ";".join(f"{k.replace('|', ',')},{s.replace('|', ',')}" for k, s in played)
+            a = cpp(pipe(p, f"{spec}|w|{seqs}|", 20, 6))
+            b = lock(pipe(p, f"{spec}|gpu|{seqs}|", 20, 6))
+            c = chk(pipe(p, f"{spec}|gpucheck|{seqs}|", 20, 6))
+            chk32(pipe(p, f"{spec}|gpucheck|{seqs}|", 20, 6))  # raises on a non-rounding miss
+            for k in ("s", "reward", "meta", "rows", "pairs"):
+                assert a[k] == b[k] == c[k], k
+    finally:
+        for d in (cpp, lock, chk, chk32):
+            d.close()
+    assert lock.timing["steps"] > 0 and gpu.max_diff < 1e-9 and gpu.flips == 0
+    assert gpu32.max_diff < 1e-3

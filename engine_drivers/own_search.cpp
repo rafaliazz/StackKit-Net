@@ -47,7 +47,9 @@
 //   PAIRS   = "r,x,y,r,x,y;..." (first and second placement per pair) or "sr"
 //   ROLLOUT = "w" (weights file), "wlog" (the same, and "states": level, lines, piece, next
 //             piece and 20 rows of every state the rollout faced in the first 8 playouts of each
-//             pair, for DAgger), or "sr"
+//             pair, for DAgger), "sr", "gpu" (every step's candidates go to the caller, which
+//             answers with its choices: chooseGpu; no weights file needed) or "gpucheck" (the
+//             same, plus this driver's own scores of every candidate, for the parity test)
 //   SEQS    = playouts x (length + 1) piece digits, row-major (the last piece of a row is the
 //             leaf's next piece), or "canonical"
 // Writes one JSON line: hybrid_lookup's fields ("order", "pairs", "n", "s", "reward", "fe",
@@ -60,6 +62,12 @@
 #include "backend/main.cpp"
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
+#include <thread>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -241,36 +249,37 @@ static void nnueBase(const unsigned board[20], int band, int next, Acc *h) {
   }
 }
 
-// Middle layer z += sum over active units i of relu(h[i]) * W2T[i] (one call per placement).
-static void middleSse(float *__restrict z, const Acc *__restrict h, const float *__restrict w2t,
+// Middle and output layers in double, so the GPU scorer (float64 there too) gets the same
+// numbers up to the last bits: z += sum over active units i of relu(h[i]) * W2T[i].
+static void middleSse(double *__restrict z, const Acc *__restrict h, const float *__restrict w2t,
                       int n, int m) {
   for (int i = 0; i < n; i++) {
-    const float a = h[i] * QINV;
-    if (a <= 0)
+    if (h[i] <= 0)
       continue;
+    const double a = h[i] * (double)QINV;
     const float *w = w2t + (size_t)i * m;
     for (int k = 0; k < m; k++)
       z[k] += a * w[k];
   }
 }
-__attribute__((target("avx2"))) static void middleAvx(float *__restrict z,
+__attribute__((target("avx2"))) static void middleAvx(double *__restrict z,
                                                       const Acc *__restrict h,
                                                       const float *__restrict w2t, int n, int m) {
   for (int i = 0; i < n; i++) {
-    const float a = h[i] * QINV;
-    if (a <= 0)
+    if (h[i] <= 0)
       continue;
+    const double a = h[i] * (double)QINV;
     const float *w = w2t + (size_t)i * m;
     for (int k = 0; k < m; k++)
       z[k] += a * w[k];
   }
 }
 
-static float nnueOut(const Acc *h, float *z) {
-  float s = BO;
+static double nnueOut(const Acc *h, double *z) {
+  double s = BO;
   if (!H2) {
     for (int j = 0; j < H; j++)
-      s += (h[j] > 0 ? h[j] * QINV : 0) * WO[j];
+      s += (h[j] > 0 ? h[j] * (double)QINV : 0) * WO[j];
     return s;
   }
   for (int k = 0; k < H2; k++)
@@ -280,6 +289,7 @@ static float nnueOut(const Acc *h, float *z) {
     s += (z[k] > 0 ? z[k] : 0) * WO[k];
   return s;
 }
+
 static int popcount(unsigned x) { return __builtin_popcount(x); }
 
 // D-T features (pack.DT_NAMES order) of one placement: rows before, rows after clear, piece rows
@@ -373,25 +383,84 @@ static void descIdx(const int height[10], const int filled[10], int out[N_DESC])
   }
 }
 
-// v3 placement descriptions: the 9 D-T features of the placement, bucketed.
-static void addDtRows(Acc *h, const unsigned before[20], const unsigned after[20],
-                      const unsigned piece4[4], int y) {
+// v3 placement descriptions: input indices of the 9 D-T features of the placement, bucketed.
+static void dtIdx(const unsigned before[20], const unsigned after[20], const unsigned piece4[4],
+                  int y, int out[9]) {
   float f[9];
   dtFeatures(before, after, piece4, y, f);
   for (int k = 0, off = V3_DT; k < 9; off += DT_COUNT[k], k++) {
     const int b = (int)std::floor(f[k] / DT_WIDTH[k]);
-    addRow(h, off + std::max(0, std::min(b, DT_COUNT[k] - 1)));
+    out[k] = off + std::max(0, std::min(b, DT_COUNT[k] - 1));
+  }
+}
+
+static void addDtRows(Acc *h, const unsigned before[20], const unsigned after[20],
+                      const unsigned piece4[4], int y) {
+  int idx[9];
+  dtIdx(before, after, piece4, y, idx);
+  for (int k : idx)
+    addRow(h, k);
+}
+
+// GPU rollout inputs (v3) of every placement of `piece` on `state`: the 200 afterstate cells packed
+// as numpy.packbits does (row-major, row 0 = top), and the 51 active non-cell input indices in
+// stackkit_net.own_search.nnue3_extras order (heights, holes, differences, wells, D-T buckets,
+// cleared, band, next).
+static const int V3_EXTRAS = N_DESC + 9 + 3;
+static void v3Inputs(const GameState &state, const Piece *piece, int next,
+                     const std::vector<LockPlacement> &placements, std::vector<uint8_t> &bits,
+                     std::vector<int16_t> &idx) {
+  const int band = (state.level >= 19) + (state.level >= 29);
+  unsigned before[20], after[20], piece4[4];
+  unsigned int board[20];
+  int height[10], filled[10], nh[10], nf[10], desc[N_DESC], dt[9];
+  rows20(state.board, before);
+  columnStats(before, height, filled);
+  for (const LockPlacement &p : placements) {
+    const int cleared = getNewBoardAndLinesCleared(state.board, p, board);
+    rows20(board, after);
+    pieceRows(piece, p, piece4);
+    if (cleared) {
+      columnStats(after, nh, nf);
+    } else { // the parent's column stats plus the piece's cells
+      std::copy(height, height + 10, nh);
+      std::copy(filled, filled + 10, nf);
+      for (int k = 0; k < 4; k++)
+        for (unsigned x = (p.y + k >= 0 && p.y + k < 20) ? piece4[k] : 0; x; x &= x - 1) {
+          const int c = 9 - __builtin_ctz(x);
+          nf[c]++;
+          nh[c] = std::max(nh[c], 20 - (p.y + k));
+        }
+    }
+    descIdx(nh, nf, desc);
+    dtIdx(before, after, piece4, p.y, dt);
+    uint8_t packed[25];
+    uint32_t acc = 0; // the 200 cells as one bit stream, 10 per row, most significant first
+    for (int r = 0, have = 0, o = 0; r < 20; r++) {
+      acc = (acc << 10) | (after[r] & FULL_ROW);
+      for (have += 10; have >= 8; have -= 8)
+        packed[o++] = (uint8_t)(acc >> (have - 8));
+    }
+    bits.insert(bits.end(), packed, packed + 25);
+    for (int k : desc)
+      idx.push_back((int16_t)k);
+    for (int k : dt)
+      idx.push_back((int16_t)k);
+    idx.push_back((int16_t)(V3_CLEARED + cleared));
+    idx.push_back((int16_t)(V3_CLEARED + 5 + band));
+    idx.push_back((int16_t)(V3_CLEARED + 8 + std::max(next, 0)));
   }
 }
 
 // The learned rollout's argmax over the placements (linear or nnue, from the weights file);
 // `next` is the piece after this one in the sequence (an nnue v2 input).
 static LockPlacement pickLearned(const GameState &state, const Piece *piece, int next,
-                                 const std::vector<LockPlacement> &placements, long long &scored) {
+                                 const std::vector<LockPlacement> &placements, long long &scored,
+                                 std::vector<double> *scoresOut = nullptr) {
   const int band = (state.level >= 19) + (state.level >= 29);
   const float *w = W[band];
   std::vector<Acc> h(H), base(H);
-  std::vector<float> z(H2);
+  std::vector<double> z(H2);
   unsigned before[20], after[20], piece4[4];
   unsigned int board[20];
   int height[10], filled[10];
@@ -406,11 +475,11 @@ static LockPlacement pickLearned(const GameState &state, const Piece *piece, int
         addRow(base.data(), k);
     }
   }
-  float best = 0;
+  double best = 0;
   size_t bestI = 0;
   for (size_t i = 0; i < placements.size(); i++) {
     const int cleared = getNewBoardAndLinesCleared(state.board, placements[i], board);
-    float s;
+    double s;
     if (kind == NNUE) {
       if (cleared) { // rows moved: from scratch
         rows20(board, after);
@@ -485,6 +554,8 @@ static LockPlacement pickLearned(const GameState &state, const Piece *piece, int
       for (int k = 0; k < 9; k++)
         s += w[k] * f[k];
     }
+    if (scoresOut)
+      scoresOut->push_back(s);
     if (i == 0 || s > best) {
       best = s;
       bestI = i;
@@ -497,7 +568,7 @@ static LockPlacement pickLearned(const GameState &state, const Piece *piece, int
 struct Out {
   std::string s, reward, fe, meta, rows, states;
   long long scored = 0;
-  double playoutMs = 0;
+  double playoutMs = 0, inputsMs = 0, waitMs = 0; // GPU rollout: building inputs, waiting
 };
 
 static void num(std::string &dst, float v) {
@@ -523,70 +594,209 @@ static const int LOGGED_PLAYOUTS = 8; // per pair, with "wlog"
 
 static int rangeIndex(int level) { return isGravityDoubled(level) ? 0 : getGravity(level); }
 
-// One playout from `state` (after the pair) along `seq`; appends its fixed score or a leaf.
-static void playout(GameState state, const Search &S, const int *seq, int length, int nextPiece,
-                    Out &out, bool logStates = false) {
-  float totalReward = 0;
+// One playout from a pair's state along `seq`. All playouts of a request advance together, one
+// move at a time (lockstep), so a GPU can score every candidate of a step in one call; each
+// playout's result does not depend on the others, so this equals playing them one by one.
+struct Run {
+  GameState state;
+  const int *seq;
+  int nextPiece, i = 0;
+  float reward = 0;
+  bool logStates, done = false;
+  // result: a leaf (reward, fe, meta, rows) or a fixed score (a death)
+  bool leaf = false;
+  float fixed = 0, fe = 0;
+  int meta[5];
+  unsigned rows[44];
+  std::string states;
+  // this step
+  EvalContext stepContext;
+  bool useStep = false;
   std::vector<LockPlacement> placements;
-  for (int i = 0; i < length; i++) {
-    EvalContext stepContext;
-    const EvalContext *ctx = &S.root;
-    const char *timeline = S.ranges[rangeIndex(state.level)].inputFrameTimeline;
-    if (S.srRollout) { // as hybrid_lookup's leafSequence
-      stepContext = getEvalContext(state, S.ranges, false, S.aggression);
-      ctx = &stepContext;
-      timeline = ctx->pieceRangeContext.inputFrameTimeline;
-    }
-    const Piece *piece = &PIECE_LIST[seq[i]];
-    if (logStates) { // level, lines, piece, next piece, 20 rows: a position the rollout faced
-      ints(out.states, {state.level, state.lines, seq[i], i + 1 < length ? seq[i + 1] : nextPiece});
-      for (int r = 0; r < 20; r++)
-        ints(out.states, {(int)(state.board[r] & FULL_ROW)});
-    }
-    placements.clear();
-    fastMoveSearch(state, piece, timeline, placements);
-    if (placements.empty()) {
-      num(out.s, ctx->weights.deathCoef);
-      return;
-    }
-    LockPlacement best;
-    if (S.srRollout) {
-      best = pickLockPlacement(state, ctx, placements);
-      out.scored += (long long)placements.size();
-    } else {
-      const int after = i + 1 < length ? seq[i + 1] : nextPiece;
-      best = pickLearned(state, piece, after, placements, out.scored);
-    }
-    GameState next = advanceGameState(state, best, ctx);
-    if (i == length - 1) {
-      if (S.srRollout) {
-        EvalContext contextRaw = *ctx;
-        if (contextRaw.aiMode != S.root.aiMode) {
-          contextRaw.aiMode = S.root.aiMode;
-          contextRaw.weights = getWeights(S.root.aiMode, false, S.aggression);
-          contextRaw.shouldRewardLineClears = (S.root.aiMode == LINEOUT);
-          next = advanceGameState(state, best, &contextRaw);
-        }
-        num(out.fe, fastEval(state, next, best, &contextRaw));
-      }
-      out.s += "null,";
-      num(out.reward, totalReward);
-      ints(out.meta, {state.level, state.lines, nextPiece, next.lines - state.lines, best.y});
-      for (int r = 0; r < 20; r++)
-        ints(out.rows, {(int)(state.board[r] & FULL_ROW)});
-      for (int r = 0; r < 20; r++)
-        ints(out.rows, {(int)(next.board[r] & FULL_ROW)});
-      unsigned p4[4];
-      pieceRows(piece, best, p4);
-      for (unsigned p : p4)
-        ints(out.rows, {(int)p});
-      return;
-    }
-    totalReward += getLineClearFactor(next.lines - state.lines, S.root.weights,
-                                      S.root.shouldRewardLineClears, state.lines,
-                                      S.root.lineoutAt29);
-    state = next;
+};
+
+static const EvalContext *ctxOf(const Run &r, const Search &S) {
+  return r.useStep ? &r.stepContext : &S.root;
+}
+static int afterPiece(const Run &r, int length) {
+  return r.i + 1 < length ? r.seq[r.i + 1] : r.nextPiece;
+}
+
+// The placements of this step's piece; a piece without one ends the playout (StackRabbit's
+// deathCoef). Returns whether the playout needs a choice.
+static bool prepare(Run &r, const Search &S, int length) {
+  const char *timeline = S.ranges[rangeIndex(r.state.level)].inputFrameTimeline;
+  r.useStep = S.srRollout;
+  if (S.srRollout) { // as hybrid_lookup's leafSequence
+    r.stepContext = getEvalContext(r.state, S.ranges, false, S.aggression);
+    timeline = r.stepContext.pieceRangeContext.inputFrameTimeline;
   }
+  if (r.logStates) { // level, lines, piece, next piece, 20 rows: a position the rollout faced
+    ints(r.states, {r.state.level, r.state.lines, r.seq[r.i], afterPiece(r, length)});
+    for (int k = 0; k < 20; k++)
+      ints(r.states, {(int)(r.state.board[k] & FULL_ROW)});
+  }
+  r.placements.clear();
+  fastMoveSearch(r.state, &PIECE_LIST[r.seq[r.i]], timeline, r.placements);
+  if (r.placements.empty()) {
+    r.fixed = ctxOf(r, S)->weights.deathCoef;
+    r.done = true;
+    return false;
+  }
+  return true;
+}
+
+// The C++ choice: StackRabbit's pickLockPlacement or the learned rollout from the weights file.
+static LockPlacement chooseHere(Run &r, const Search &S, int length, long long &scored) {
+  if (S.srRollout) {
+    scored += (long long)r.placements.size();
+    return pickLockPlacement(r.state, ctxOf(r, S), r.placements);
+  }
+  return pickLearned(r.state, &PIECE_LIST[r.seq[r.i]], afterPiece(r, length), r.placements,
+                     scored);
+}
+
+// Play the chosen placement: the last move makes a leaf, earlier ones add their line-clear reward.
+static void apply(Run &r, const Search &S, const LockPlacement &best, int length) {
+  const EvalContext *ctx = ctxOf(r, S);
+  const Piece *piece = &PIECE_LIST[r.seq[r.i]];
+  GameState next = advanceGameState(r.state, best, ctx);
+  if (r.i == length - 1) {
+    if (S.srRollout) {
+      EvalContext contextRaw = *ctx;
+      if (contextRaw.aiMode != S.root.aiMode) {
+        contextRaw.aiMode = S.root.aiMode;
+        contextRaw.weights = getWeights(S.root.aiMode, false, S.aggression);
+        contextRaw.shouldRewardLineClears = (S.root.aiMode == LINEOUT);
+        next = advanceGameState(r.state, best, &contextRaw);
+      }
+      r.fe = fastEval(r.state, next, best, &contextRaw);
+    }
+    const int m[5] = {r.state.level, r.state.lines, r.nextPiece, next.lines - r.state.lines, best.y};
+    std::copy(m, m + 5, r.meta);
+    for (int k = 0; k < 20; k++) {
+      r.rows[k] = r.state.board[k] & FULL_ROW;
+      r.rows[20 + k] = next.board[k] & FULL_ROW;
+    }
+    pieceRows(piece, best, r.rows + 40);
+    r.leaf = r.done = true;
+    return;
+  }
+  r.reward += getLineClearFactor(next.lines - r.state.lines, S.root.weights,
+                                 S.root.shouldRewardLineClears, r.state.lines, S.root.lineoutAt29);
+  r.state = next;
+  r.i++;
+}
+
+static void emit(const Run &r, const Search &S, Out &out) {
+  out.states += r.states;
+  if (!r.leaf) {
+    num(out.s, r.fixed);
+    return;
+  }
+  out.s += "null,";
+  num(out.reward, r.reward);
+  if (S.srRollout)
+    num(out.fe, r.fe);
+  for (int v : r.meta)
+    ints(out.meta, {v});
+  for (unsigned v : r.rows)
+    ints(out.rows, {(int)v});
+}
+
+static const size_t INPUT_THREADS = 8; // threads building GPU rollout inputs
+
+static void writeBin(const void *p, size_t n) { std::cout.write((const char *)p, (std::streamsize)n); }
+
+// The GPU choice for every live playout of a step (rollout "gpu"): writes
+//   int32 {1, live, candidates}, int32 count per live playout, uint8 cells[candidates][25],
+//   int16 indices[candidates][51]   (v3Inputs)
+//   [rollout "gpucheck" only: float64 scores[candidates] of the weights file's network, here]
+// and reads int32 live, int16 choice per live playout (an index into its placements).
+static bool chooseGpu(std::vector<Run *> &live, int length, std::vector<int> &choice,
+                      long long &scored, bool check, Out &out) {
+  const auto t0 = std::chrono::steady_clock::now();
+  std::vector<int32_t> counts;
+  for (Run *r : live)
+    counts.push_back((int32_t)r->placements.size());
+  // inputs of the live playouts in contiguous slices, one per thread, joined in order
+  const int threads = (int)std::max<size_t>(1, std::min<size_t>(INPUT_THREADS, live.size() / 64));
+  std::vector<std::vector<uint8_t>> partBits(threads);
+  std::vector<std::vector<int16_t>> partIdx(threads);
+  std::vector<std::thread> pool;
+  for (int t = 0; t < threads; t++)
+    pool.emplace_back([&, t] {
+      for (size_t k = live.size() * t / threads; k < live.size() * (t + 1) / threads; k++) {
+        Run *r = live[k];
+        v3Inputs(r->state, &PIECE_LIST[r->seq[r->i]], afterPiece(*r, length), r->placements,
+                 partBits[t], partIdx[t]);
+      }
+    });
+  for (std::thread &th : pool)
+    th.join();
+  std::vector<uint8_t> bits;
+  std::vector<int16_t> idx;
+  for (int t = 0; t < threads; t++) {
+    bits.insert(bits.end(), partBits[t].begin(), partBits[t].end());
+    idx.insert(idx.end(), partIdx[t].begin(), partIdx[t].end());
+  }
+  const int32_t hdr[3] = {1, (int32_t)live.size(), (int32_t)(bits.size() / 25)};
+  scored += hdr[2];
+  const auto t1 = std::chrono::steady_clock::now();
+  out.inputsMs += std::chrono::duration<double, std::milli>(t1 - t0).count();
+  writeBin(hdr, sizeof(hdr));
+  writeBin(counts.data(), counts.size() * sizeof(int32_t));
+  writeBin(bits.data(), bits.size());
+  writeBin(idx.data(), idx.size() * sizeof(int16_t));
+  if (check) { // the C++ scores of the same candidates, for the GPU parity test
+    std::vector<double> here;
+    long long unused = 0;
+    for (Run *r : live)
+      pickLearned(r->state, &PIECE_LIST[r->seq[r->i]], afterPiece(*r, length), r->placements,
+                  unused, &here);
+    writeBin(here.data(), here.size() * sizeof(double));
+  }
+  std::cout.flush();
+  int32_t n = -1;
+  std::vector<int16_t> got(live.size());
+  if (!std::cin.read((char *)&n, sizeof(n)) || n != (int32_t)live.size()
+      || !std::cin.read((char *)got.data(), (std::streamsize)(got.size() * sizeof(int16_t))))
+    return false;
+  out.waitMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1)
+                    .count();
+  for (size_t k = 0; k < live.size(); k++) {
+    if (got[k] < 0 || got[k] >= counts[k])
+      return false;
+    choice[k] = got[k];
+  }
+  return true;
+}
+
+// Play every run to its end, all advancing one move per round.
+static bool playAll(std::vector<Run> &runs, const Search &S, int length, bool gpu, bool check,
+                    Out &out) {
+  long long &scored = out.scored;
+  std::vector<Run *> live;
+  std::vector<int> choice;
+  for (int step = 0; step < length; step++) {
+    live.clear();
+    for (Run &r : runs)
+      if (!r.done && prepare(r, S, length))
+        live.push_back(&r);
+    if (live.empty())
+      break;
+    if (gpu) {
+      choice.assign(live.size(), 0);
+      if (!chooseGpu(live, length, choice, scored, check, out))
+        return false;
+      for (size_t k = 0; k < live.size(); k++)
+        apply(*live[k], S, live[k]->placements[choice[k]], length);
+    } else {
+      for (Run *r : live)
+        apply(*r, S, chooseHere(*r, S, length, scored), length);
+    }
+  }
+  return true;
 }
 
 static std::string jsonList(std::string s) {
@@ -627,11 +837,14 @@ static std::string run(const std::string &line) {
             && line.find_first_not_of("01") == 200 && f[2].size() == 1 && f[3].size() == 1
             && f[2][0] >= '0' && f[2][0] <= '6' && f[3][0] >= '0' && f[3][0] <= '6'
             && !f[4].empty() && f[4].find_first_not_of("X.") == std::string::npos
-            && f[9] == "-1" && (f[11] == "w" || f[11] == "wlog" || f[11] == "sr");
+            && f[9] == "-1"
+            && (f[11] == "w" || f[11] == "wlog" || f[11] == "sr" || f[11] == "gpu"
+                || f[11] == "gpucheck");
   if (!ok)
     return "{\"error\":\"expected board|level|lines|cur|next|timeline|playouts|length|breadth|"
            "aggression|-1|PAIRS|w or sr|SEQS|\"}";
-  if (f[11] != "sr" && !haveWeights)
+  const bool check = f[11] == "gpucheck", gpu = f[11] == "gpu" || check;
+  if (f[11] != "sr" && f[11] != "gpu" && !haveWeights)
     return "{\"error\":\"rollout w needs a weights file argument\"}";
   const int level = std::stoi(f[0]), lines = std::stoi(f[1]);
   const int playoutCount = std::stoi(f[5]), length = std::stoi(f[6]), breadth = std::stoi(f[7]);
@@ -740,6 +953,7 @@ static std::string run(const std::string &line) {
   Out out;
   std::string pairJson, secondJson;
   const auto t0 = std::chrono::steady_clock::now();
+  std::vector<Run> runs;
   for (const Pair &p : pairs) {
     pairJson += "[\"" + p.first + "\",";
     num(pairJson, p.reward);
@@ -748,18 +962,33 @@ static std::string run(const std::string &line) {
     if (!p.played)
       continue;
     for (int i = 0; i < n; i++) {
-      const int *seq = sequences + i * stride;
-      playout(p.state, S, seq, length, length < stride ? seq[length] : -1, out,
-              S.logStates && i < LOGGED_PLAYOUTS);
+      Run r;
+      r.state = p.state;
+      r.seq = sequences + i * stride;
+      r.nextPiece = length < stride ? r.seq[length] : -1;
+      r.logStates = S.logStates && i < LOGGED_PLAYOUTS;
+      runs.push_back(std::move(r));
     }
+  }
+  if (check && (kind != NNUE || nnueVersion != 3))
+    return "{\"error\":\"gpucheck needs an nnue 3 weights file\"}";
+  if (!playAll(runs, S, length, gpu, check, out))
+    return "{\"error\":\"bad GPU choices\"}";
+  for (const Run &r : runs)
+    emit(r, S, out);
+  if (gpu) { // end of the binary step blocks
+    const int32_t hdr[3] = {0, 0, 0};
+    writeBin(hdr, sizeof(hdr));
   }
   out.playoutMs =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   std::string orderJson;
   for (const std::string &k : order)
     orderJson += "\"" + k + "\",";
-  char tail[96];
-  snprintf(tail, sizeof(tail), ",\"scored\":%lld,\"playout_ms\":%.3f", out.scored, out.playoutMs);
+  char tail[160];
+  snprintf(tail, sizeof(tail),
+           ",\"scored\":%lld,\"playout_ms\":%.3f,\"inputs_ms\":%.3f,\"gpu_wait_ms\":%.3f",
+           out.scored, out.playoutMs, out.inputsMs, out.waitMs);
   return "{\"order\":" + jsonList(orderJson) + ",\"pairs\":" + jsonList(pairJson)
          + ",\"second\":" + jsonList(secondJson) + ",\"n\":" + std::to_string(n)
          + ",\"s\":" + jsonList(out.s) + ",\"reward\":" + jsonList(out.reward)
@@ -768,6 +997,10 @@ static std::string run(const std::string &line) {
 }
 
 int main(int argc, char **argv) {
+#ifdef _WIN32
+  _setmode(_fileno(stdout), _O_BINARY); // GPU step blocks are binary; lines end in \n only
+  _setmode(_fileno(stdin), _O_BINARY);
+#endif
   if (argc > 1 && !(haveWeights = loadWeights(argv[1]))) {
     std::cerr << "own_search: cannot read linear rollout weights from " << argv[1] << std::endl;
     return 2;

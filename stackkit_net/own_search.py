@@ -55,7 +55,8 @@ N_DT = len(DT_NAMES)
 BANDS = 3  # gravity bands: level < 19, 19-28, >= 29 (as model.candidate_features)
 OUTSIDE = -1e4
 STATS = ("moves", "leaves", "pairs", "scored", "search_s", "playout_s", "lookup_s",
-         "shortlist_s", "net_s", "total_s")  # fmt: skip
+         "shortlist_s", "net_s", "total_s", "rollout_gpu_s", "rollout_io_s", "cpp_inputs_s",
+         "cpp_wait_s")  # fmt: skip
 
 
 def band(level) -> np.ndarray:
@@ -331,10 +332,10 @@ def nnue2_scores(net: dict, cells, cleared, level, nxt, dt=None) -> np.ndarray:
     w1 = t(net["w1"])
     with torch.no_grad():
         h = cells.float() @ w1[:200] + nn.functional.embedding_bag(idx, w1, mode="sum")
-    h = np.maximum(h.numpy() + net["b1"], 0)
+    h = np.maximum(h.numpy() + net["b1"], 0).astype(np.float64)  # later layers in float64 (driver)
     if net["h2"]:
-        h = np.maximum(h @ net["w2"].T + net["b2"], 0)
-    return h @ net["wo"] + net["bo"]
+        h = np.maximum(h @ net["w2"].T.astype(np.float64) + net["b2"], 0)
+    return h @ net["wo"].astype(np.float64) + net["bo"]
 
 
 def nnue_scores(net: dict, cells, cleared, level) -> np.ndarray:
@@ -520,23 +521,146 @@ def train_rollout(dirs, out: Path, chunks=4, steps=400, lr=0.05, tau=4.9, floor=
 
 
 class Driver:
-    """A long-lived own_search process (weights file or None). Not thread-safe."""
+    """A long-lived own_search process (weights file or None). Not thread-safe.
 
-    def __init__(self, weights=None):
+    With rollout "gpu" or "gpucheck" in the request, the driver stops at every playout step with
+    all candidates of all live playouts (own_search.cpp, chooseGpu); `scorer(bits, idx, counts,
+    here)` returns one choice per live playout (`here`: the driver's own scores, gpucheck only).
+    Pipes are binary; `timing` accumulates the seconds spent in the scorer and in the transfer."""
+
+    def __init__(self, weights=None, scorer=None):
         args = [str(binary("own_search"))] + ([str(weights)] if weights else [])
-        self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.scorer = scorer
+        self.timing = {"score_s": 0.0, "transfer_s": 0.0, "steps": 0, "candidates": 0}
 
     def close(self) -> None:
         self.proc.stdin.close()
         self.proc.wait()
 
+    def _read(self, n: int) -> bytes:
+        b = self.proc.stdout.read(n)
+        if len(b) != n:
+            raise EngineError("own_search exited during a GPU step")
+        return b
+
+    def _steps(self, check: bool) -> None:
+        t = self.timing
+        while True:
+            t0 = time.perf_counter()
+            kind, live, n = np.frombuffer(self._read(12), dtype=np.int32)
+            if kind == 0:
+                t["transfer_s"] += time.perf_counter() - t0
+                return
+            counts = np.frombuffer(self._read(4 * live), dtype=np.int32)
+            bits = np.frombuffer(self._read(25 * n), dtype=np.uint8).reshape(n, 25)
+            idx = np.frombuffer(self._read(2 * V3_EXTRAS * n), dtype=np.int16).reshape(n, V3_EXTRAS)
+            here = np.frombuffer(self._read(8 * n), dtype=np.float64) if check else None
+            t1 = time.perf_counter()
+            choice = np.asarray(self.scorer(bits, idx, counts, here), dtype=np.int16)
+            t2 = time.perf_counter()
+            self.proc.stdin.write(np.int32(live).tobytes() + choice.tobytes())
+            self.proc.stdin.flush()
+            t["transfer_s"] += (t1 - t0) + (time.perf_counter() - t2)
+            t["score_s"] += t2 - t1
+            t["steps"] += 1
+            t["candidates"] += int(n)
+
     def __call__(self, line: str) -> dict:
-        self.proc.stdin.write(line + "\n")
+        self.proc.stdin.write(line.encode() + b"\n")
         self.proc.stdin.flush()
-        r = json.loads(self.proc.stdout.readline() or '{"error":"own_search exited"}')
+        mode = line.split("|")[-3]
+        if mode in ("gpu", "gpucheck"):
+            self._steps(mode == "gpucheck")
+        r = json.loads(self.proc.stdout.readline() or b'{"error":"own_search exited"}')
         if "error" in r:
             raise EngineError(f"own_search: {r['error']}")
         return r
+
+
+V3_EXTRAS = (
+    51  # own_search.cpp v3Inputs: 39 column descriptions, 9 D-T buckets, cleared, band, next
+)
+
+
+class GpuRollout:
+    """A v3 rollout network (`own-rollout nnue 3` file) scoring a lockstep step on a device.
+
+    The first layer is exactly the driver's: its int16-quantized weights, so every sum is an
+    integer over the power-of-two scale (on CUDA the cell part runs as two exact int8 matmuls,
+    weight = 256 a + b). The middle and output layers run in float32 (`precision="fp32"`, fast;
+    the driver uses float64, so scores differ by float rounding only, about 1e-6) or float64
+    (`"fp64"`: the driver's numbers up to the last bits; the parity tests use it). Ties go to the
+    first candidate (torch.argmax), as in the driver. `lock` serializes threads."""
+
+    def __init__(self, path, device: str = "cuda", lock=None, precision: str = "fp32"):
+        net = load_nnue2(path)
+        if net["version"] != 3:
+            raise ValueError(f"{path}: the GPU rollout reads nnue 3 files")
+        torch.backends.cuda.matmul.allow_tf32 = False  # sums must not drop mantissa bits
+        d = torch.device(device)
+        ft = torch.float64 if precision == "fp64" else torch.float32
+        f32 = lambda a: torch.as_tensor(np.asarray(a), dtype=torch.float32, device=d)  # noqa: E731
+        fx = lambda a: torch.as_tensor(np.asarray(a), dtype=ft, device=d)  # noqa: E731
+        self.device, self.h2, self.lock, self.ft = (
+            d,
+            net["h2"],
+            lock or contextlib.nullcontext(),
+            ft,
+        )
+        self.qs = net["qs"]
+        self.w1, self.b1 = f32(net["w1"]), f32(net["b1"])
+        self.w2 = fx(net["w2"]) if self.h2 else None
+        self.b2 = fx(net["b2"]) if self.h2 else None
+        self.wo, self.bo = fx(net["wo"]), float(net["bo"])
+        self.shifts = torch.arange(7, -1, -1, device=d, dtype=torch.uint8)
+        self.int8 = d.type == "cuda"
+        if self.int8:  # cell weights k = 256 a + b, both int8 (|k| <= 32000 by the quantization)
+            k = torch.as_tensor(np.round(net["w1"][:200] * self.qs).astype(np.int64), device=d)
+            a = torch.div(k + 128, 256, rounding_mode="floor")
+            self.wa, self.wb = a.to(torch.int8), (k - 256 * a).to(torch.int8)
+        self.max_diff = 0.0  # gpucheck: largest |GPU - driver| score difference seen
+        self.flips = 0  # gpucheck: near-tie choices that differ from the driver's
+
+    @torch.inference_mode()
+    def scores(self, bits: np.ndarray, idx: np.ndarray) -> torch.Tensor:
+        n = len(bits)
+        b = torch.from_numpy(np.array(bits)).to(self.device)
+        cells = ((b[:, :, None] >> self.shifts) & 1).reshape(n, 200)
+        if self.int8 and n > 16:  # torch._int_mm needs more than 16 rows
+            c8 = cells.to(torch.int8)
+            hc = (256 * torch._int_mm(c8, self.wa) + torch._int_mm(c8, self.wb)).float() / self.qs
+        else:
+            hc = cells.float() @ self.w1[:200]
+        i = torch.from_numpy(np.array(idx)).to(self.device).long()
+        h = hc + nn.functional.embedding_bag(i, self.w1, mode="sum") + self.b1
+        x = torch.relu(h).to(self.ft)
+        if self.h2:
+            x = torch.relu(x @ self.w2.T + self.b2)
+        return (x @ self.wo + self.bo).double()
+
+    @torch.inference_mode()
+    def __call__(self, bits, idx, counts, here=None) -> np.ndarray:
+        with self.lock:
+            s = self.scores(bits, idx)
+            c = torch.from_numpy(counts.astype(np.int64)).to(self.device)
+            ar = torch.arange(int(c.max()), device=self.device)
+            mask = ar < c[:, None]
+            pos = (torch.cumsum(c, 0) - c)[:, None] + ar
+            padded = torch.full(mask.shape, -torch.inf, dtype=s.dtype, device=self.device)
+            padded[mask] = s[pos[mask]]
+            choice = padded.argmax(1).cpu().numpy()
+        if here is not None:
+            sc = s.cpu().numpy()
+            self.max_diff = max(self.max_diff, float(np.abs(sc - here).max()))
+            pc = np.full(mask.shape, -np.inf)
+            pc[mask.cpu().numpy()] = here[pos[mask].cpu().numpy()]
+            best, rows = pc.max(1), np.arange(len(pc))
+            differ = pc.argmax(1) != choice
+            self.flips += int(differ.sum())  # only near-ties may differ (float rounding)
+            if (best - pc[rows, choice] > 1e-4 * np.maximum(1, np.abs(best)))[differ].any():
+                raise AssertionError("GPU and driver choose differently beyond float rounding")
+        return choice
 
 
 def board_string(rows) -> str:
@@ -558,7 +682,8 @@ def select_pairs(joint: list[tuple[float, str, str]], breadth: int, cap: int) ->
 class OwnSearch:
     """The own search as an oracle-benchmark agent (callable) and a game agent (evaluate).
 
-    rollout: weights file of rollout (A), or "sr" (test switch). shortlist: "policy" or "sr"
+    rollout: a weights file (played in C++), "gpu:FILE" (an nnue 3 file scored on `device` in
+    lockstep, one batched call per playout step), or "sr" (test switch). shortlist: "policy" or "sr"
     (test switch); sequences: "sampled" or "canonical" (test switch). `net` and `lock` let
     threads share one network (call it under `lock`)."""
 
@@ -572,7 +697,11 @@ class OwnSearch:
             raise ValueError("own search needs a net without the depth-0 input")
         self.lock = lock or contextlib.nullcontext()
         self.sr_rollout = rollout == "sr"
-        self.driver = Driver(None if self.sr_rollout else rollout)
+        self.gpu_rollout = str(rollout).startswith("gpu:")
+        if self.gpu_rollout:  # lockstep: every playout step scored in one batched call
+            self.driver = Driver(None, GpuRollout(str(rollout)[4:], self.device, self.lock))
+        else:
+            self.driver = Driver(None if self.sr_rollout else rollout)
         self.af = Afterstates().__enter__()
         self.playouts, self.length, self.breadth = playouts, length, breadth
         self.firsts, self.cap, self.seed = firsts, cap, seed
@@ -669,7 +798,8 @@ class OwnSearch:
             seqs = "".join(map(str, s.ravel().tolist()))
         base = encode_request(p["board"], p["level"], p["lines"], p["cur_piece"], p["next_piece"],
                               p["timeline"], self.playouts, self.length, self.breadth)  # fmt: skip
-        return base + f"{pairs}|{'sr' if self.sr_rollout else 'w'}|{seqs}|"
+        mode = "sr" if self.sr_rollout else "gpu" if self.gpu_rollout else "w"
+        return base + f"{pairs}|{mode}|{seqs}|"
 
     def score(self, p: dict) -> dict[str, float]:
         t0 = time.perf_counter()
@@ -683,8 +813,10 @@ class OwnSearch:
                 return {k: OUTSIDE + v for k, v in logits.items()}
             pairs = ";".join(f"{a.replace('|', ',')},{b.replace('|', ',')}" for _, a, b in chosen)
         t1 = time.perf_counter()
+        g0, io0 = self.driver.timing["score_s"], self.driver.timing["transfer_s"]
         rec = self.driver(self.request(p, pairs))
         t2 = time.perf_counter()
+        gpu_s, io_s = self.driver.timing["score_s"] - g0, self.driver.timing["transfer_s"] - io0
         leaf = np.zeros(0, dtype=np.float32)
         if rec["meta"]:
             leaf = self.values(*leaf_inputs(rec, len(p["timeline"]))).astype(np.float32)
@@ -695,7 +827,10 @@ class OwnSearch:
         for k, v in (("moves", 1), ("leaves", len(rec["meta"]) // 5), ("scored", rec["scored"]),
                      ("pairs", sum(x[2] for x in rec["pairs"])), ("search_s", rec["ms"] / 1000),
                      ("playout_s", rec["playout_ms"] / 1000), ("shortlist_s", t1 - t0),
-                     ("lookup_s", t2 - t1), ("net_s", t3 - t2), ("total_s", t3 - t0)):  # fmt: skip
+                     ("lookup_s", t2 - t1), ("net_s", t3 - t2), ("total_s", t3 - t0),
+                     ("rollout_gpu_s", gpu_s), ("rollout_io_s", io_s),
+                     ("cpp_inputs_s", rec.get("inputs_ms", 0) / 1000),
+                     ("cpp_wait_s", rec.get("gpu_wait_ms", 0) / 1000)):  # fmt: skip
             st[k] = st.get(k, 0) + v
         self.last = {"pairs": pairs, "rec": rec}
         return out
