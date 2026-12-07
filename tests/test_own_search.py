@@ -190,26 +190,27 @@ def random_nnue(path, seed, hidden=8):
     return m, load_nnue(path)
 
 
-def random_nnue2(path, seed, h1=16, h2=8):
+def random_nnue2(path, seed, h1=16, h2=8, version=2):
     torch.manual_seed(seed)
-    m = Nnue2Rollout(h1, h2)
+    m = Nnue2Rollout(h1, h2, version)
     with torch.no_grad():
         m.l1.bias.add_(0.3)  # most units active, so heights and holes matter
     export_nnue2(m, path)
     return m, load_nnue2(path)
 
 
-@pytest.mark.parametrize("h2", [0, 8])
-def test_nnue2_export_round_trip(tmp_path, h2):
-    m, net = random_nnue2(tmp_path / "b2.txt", 0, 16, h2)
+@pytest.mark.parametrize("h2,version", [(0, 2), (8, 2), (8, 3)])
+def test_nnue2_export_round_trip(tmp_path, h2, version):
+    m, net = random_nnue2(tmp_path / "b2.txt", 0, 16, h2, version)
+    dt = torch.rand(30, 9) * 30
     g = torch.Generator().manual_seed(1)
     board = (torch.rand(30, 200, generator=g) < 0.4).to(torch.uint8)
     cleared = torch.randint(0, 5, (30,), generator=g)
     nxt = torch.randint(0, 7, (30,), generator=g)
     for level in (18, 19, 29):
         bands = torch.full((30,), (level >= 19) + (level >= 29))
-        ref = m(board, cleared, bands, nxt).detach().numpy()
-        got = nnue2_scores(net, board.numpy(), cleared.numpy(), level, nxt.numpy())
+        ref = m(board, cleared, bands, nxt, dt).detach().numpy()
+        got = nnue2_scores(net, board.numpy(), cleared.numpy(), level, nxt.numpy(), dt.numpy())
         assert np.allclose(got, ref, atol=1e-4)
     with pytest.raises(ValueError):
         load_nnue(tmp_path / "b2.txt")
@@ -238,7 +239,7 @@ def test_nnue_export_round_trip(tmp_path):
 
 
 @pytest.mark.engine
-@pytest.mark.parametrize("kind", ["linear", "nnue", "nnue2"])
+@pytest.mark.parametrize("kind", ["linear", "nnue", "nnue2", "nnue3"])
 def test_learned_rollout_matches_python(tmp_path, kind):
     """A playout of length 1: the C++ rollout's move is the argmax of the same weights on
     Python's inputs of the same candidates (pack.dt_features for linear, cells for nnue)."""
@@ -250,7 +251,7 @@ def test_learned_rollout_matches_python(tmp_path, kind):
         elif kind == "nnue":
             _, net = random_nnue(tmp_path / f"w{seed}.txt", seed)
         else:
-            _, net = random_nnue2(tmp_path / f"w{seed}.txt", seed)
+            _, net = random_nnue2(tmp_path / f"w{seed}.txt", seed, version=int(kind[-1]))
         seqs = sample_sequences(p["next_piece"], 8, 2, seed)
         d = Driver(tmp_path / f"w{seed}.txt")
         try:
@@ -278,7 +279,7 @@ def test_learned_rollout_matches_python(tmp_path, kind):
                     if kind == "nnue":
                         sc = nnue_scores(net, bits, cl, meta[i, 0])
                     else:  # the leaf's next piece is the sequence's second piece
-                        sc = nnue2_scores(net, bits, cl, meta[i, 0], int(seqs[i, 1]))
+                        sc = nnue2_scores(net, bits, cl, meta[i, 0], int(seqs[i, 1]), c["dt"])
                     got = max(s for s, x in zip(sc, cands, strict=True)
                               if x[2] == rows[i, 20:40].tolist())  # fmt: skip
                     assert got >= sc.max() - 1e-4

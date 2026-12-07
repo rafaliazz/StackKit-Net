@@ -63,7 +63,12 @@ class EnsTargets:
             raise ValueError(f"{path} covers {own}: list those --packed dirs first, in order")
         self.fallback = fallback
         dirs = list(dirs)[: len(own)]
-        self.logp = z["logp"].astype(np.float16)
+        # float16 copy beside the file, memory-mapped (no private copy per training process)
+        f16 = Path(path).with_name(Path(path).stem + ".logp-f16.npy")
+        if not f16.exists():
+            np.save(f16.with_suffix(".tmp.npy"), z["logp"].astype(np.float16))
+            f16.with_suffix(".tmp.npy").replace(f16)
+        self.logp = np.load(f16, mmap_mode="r")
         self.at, n = {}, 0
         for p in chunk_paths(dirs):
             with np.load(p) as c:
@@ -179,7 +184,7 @@ def train(model, dirs, cache: Path, epochs=4, alpha=1.0, temp=1.0, tau=4.9, lr=3
             d = load_chunk(p, cache)
             keep = np.nonzero(~is_val(d["seed"], val_frac))[0]
             a_chunk = 1.0 if np.isnan(d["rating"]).any() else alpha  # DAgger chunks: net only
-            use = ("bits", "cleared", "rating", "logits", "ncand", "off", "level", "next")
+            use = ("bits", "cleared", "rating", "logits", "ncand", "off", "level", "next", "dt")
             g = {k: torch.as_tensor(np.ascontiguousarray(d[k])).to(device) for k in use}
             g["cleared"], g["ncand"] = g["cleared"].long(), g["ncand"].long()
             cmax = int(g["ncand"].max())
@@ -189,7 +194,7 @@ def train(model, dirs, cache: Path, epochs=4, alpha=1.0, temp=1.0, tau=4.9, lr=3
                 bands = band_t(g["level"][b].long().repeat_interleave(g["ncand"][b]))
                 args = (cells, g["cleared"][ci], bands)
                 if isinstance(model, Nnue2Rollout):
-                    args += (g["next"][b].long().repeat_interleave(g["ncand"][b]),)
+                    args += (g["next"][b].long().repeat_interleave(g["ncand"][b]), g["dt"][ci])
                 s = spread(model(*args), mask)
                 tg = target(spread(g["rating"][ci], mask), spread(g["logits"][ci], mask), mask,
                             a_chunk, temp, tau)  # fmt: skip
@@ -257,11 +262,11 @@ def file_scores(path, vs: dict) -> np.ndarray:
         return np.concatenate([nnue_scores(net, cells_of({"bits": vs["bits"][i : i + 30_000]}),
                                            cl[i : i + 30_000], vs["level_c"][i : i + 30_000])
                                for i in range(0, len(cl), 30_000)])  # fmt: skip
-    if head == "own-rollout nnue 2":
+    if head in ("own-rollout nnue 2", "own-rollout nnue 3"):
         net, k = load_nnue2(path), 20_000
         return np.concatenate([nnue2_scores(net, cells_of({"bits": vs["bits"][i : i + k]}),
                                             cl[i : i + k], vs["level_c"][i : i + k],
-                                            vs["next_c"][i : i + k])
+                                            vs["next_c"][i : i + k], vs["dt"][i : i + k])
                                for i in range(0, len(cl), k)])  # fmt: skip
     raise ValueError(f"{path}: unknown rollout kind {head!r}")
 
@@ -364,7 +369,7 @@ def main(argv=None) -> None:
     d.add_argument("cache", type=Path)
     t = sub.add_parser("train")
     t.add_argument("out", type=Path)
-    t.add_argument("--kind", choices=("nnue1", "nnue2"), default="nnue1")
+    t.add_argument("--kind", choices=("nnue1", "nnue2", "nnue3"), default="nnue1")
     t.add_argument("--hidden", type=int, default=64, help="nnue1 hidden, nnue2 accumulator width")
     t.add_argument("--h2", type=int, default=32, help="nnue2 middle layer (0 = none)")
     t.add_argument("--epochs", type=int, default=4)
@@ -373,6 +378,7 @@ def main(argv=None) -> None:
     t.add_argument("--tau", type=float, default=4.9, help="teacher softmax(rating / tau)")
     t.add_argument("--lr", type=float, default=3e-3)
     t.add_argument("--batch", type=int, default=1024)
+    t.add_argument("--no-val", action="store_true", help="skip validation (use `table`)")
     g = sub.add_parser("dagger-collect")
     g.add_argument("out", type=Path)
     g.add_argument("--rollout", type=Path, required=True)
@@ -399,15 +405,19 @@ def main(argv=None) -> None:
     elif a.cmd == "distill":
         distill(a.ckpt, a.packed, a.cache, a.device)
     elif a.cmd == "train":
-        model = NnueRollout(a.hidden) if a.kind == "nnue1" else Nnue2Rollout(a.hidden, a.h2)
+        model = (
+            NnueRollout(a.hidden)
+            if a.kind == "nnue1"
+            else Nnue2Rollout(a.hidden, a.h2, int(a.kind[-1]))
+        )
         t0 = time.monotonic()
         train(model, a.packed, a.cache, a.epochs, a.alpha, a.temp, a.tau, a.lr, a.batch, a.device)
         (export_nnue if a.kind == "nnue1" else export_nnue2)(model.cpu(), a.out)
-        vs = val_set(a.packed, None)
-        res = {"kind": a.kind, "hidden": a.hidden, "h2": a.h2 if a.kind == "nnue2" else None,
+        vs = None if a.no_val else val_set(a.packed, None)
+        res = {"kind": a.kind, "hidden": a.hidden, "h2": a.h2 if a.kind != "nnue1" else None,
                "epochs": a.epochs, "alpha": a.alpha,
                "temp": a.temp, "tau": a.tau, "lr": a.lr, "dirs": [str(x) for x in a.packed],
-               "val": metrics(file_scores(a.out, vs), vs),
+               "val": metrics(file_scores(a.out, vs), vs) if vs else None,
                "minutes": round((time.monotonic() - t0) / 60, 1)}  # fmt: skip
         Path(str(a.out) + ".json").write_text(json.dumps(res, indent=1) + "\n")
         print(json.dumps(res, indent=1))

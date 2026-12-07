@@ -79,6 +79,13 @@ static int nnueVersion = 0, H = 0, H2 = 0;
 static int inCleared = 200, inBand = 205, inNext = -1;
 static const int IN_HEIGHT = 200, IN_HOLES = 410;
 static std::vector<float> N1, B1, W2T, B2V, WO; // [IN][H], [H], [H][H2], [H2], [H2 or H]
+// v3 (stackkit_net.own_search, owner-approved board descriptions): v2's cells, heights and holes,
+// plus neighbour height differences (9 x 17), well depth (10 x 9) and the placement's 9 D-T
+// features bucketed (width, count per feature), then cleared, band, next piece.
+static const int V3_DIFF = 490, V3_WELL = 643, V3_DT = 733;
+static const int DT_WIDTH[9] = {1, 1, 2, 2, 1, 1, 2, 1, 1};
+static const int DT_COUNT[9] = {20, 17, 40, 40, 40, 40, 40, 20, 21};
+static const int V3_CLEARED = V3_DT + 278, V3_IN = V3_CLEARED + 15;
 static float BO = 0;
 
 static bool readFloats(std::ifstream &f, std::vector<float> &v, size_t n) {
@@ -103,7 +110,7 @@ static bool loadWeights(const char *path) {
           return false;
     return true;
   }
-  if (b != "nnue" || (version != 1 && version != 2))
+  if (b != "nnue" || version < 1 || version > 3)
     return false;
   kind = NNUE;
   nnueVersion = version;
@@ -112,9 +119,13 @@ static bool loadWeights(const char *path) {
     if (!(f >> H) || H <= 0 || H > 4096)
       return false;
   } else {
-    if (!(f >> H >> H2 >> inputs) || H <= 0 || H > 4096 || H2 < 0 || H2 > 256 || inputs != 505)
+    const int want = version == 2 ? 505 : V3_IN;
+    if (!(f >> H >> H2 >> inputs) || H <= 0 || H > 4096 || H2 < 0 || H2 > 256 || inputs != want)
       return false;
-    inCleared = 490, inBand = 495, inNext = 498;
+    if (version == 2)
+      inCleared = 490, inBand = 495, inNext = 498;
+    else
+      inCleared = V3_CLEARED, inBand = V3_CLEARED + 5, inNext = V3_CLEARED + 8;
   }
   if (!readFloats(f, N1, (size_t)inputs * H) || !readFloats(f, B1, H))
     return false;
@@ -310,6 +321,27 @@ static void pieceRows(const Piece *piece, const LockPlacement &p, unsigned out[4
     out[k] = SHIFTBY(piece->rowsByRotation[p.rotationIndex][k], p.x) & FULL_ROW;
 }
 
+// v3 board and placement descriptions of an afterstate (all but the cells).
+static void addDescriptions3(float *h, const unsigned before[20], const unsigned after[20],
+                             const unsigned piece4[4], int y) {
+  int height[10], filled[10];
+  columnStats(after, height, filled);
+  for (int c = 0; c < 10; c++) {
+    addRow(h, heightInput(c, height[c]));
+    addRow(h, holesInput(c, height[c], filled[c]));
+    const int l = c ? height[c - 1] : 20, r = c < 9 ? height[c + 1] : 20;
+    addRow(h, V3_WELL + c * 9 + std::max(0, std::min(std::min(l, r) - height[c], 8)));
+    if (c < 9)
+      addRow(h, V3_DIFF + c * 17 + 8 + std::max(-8, std::min(height[c + 1] - height[c], 8)));
+  }
+  float f[9];
+  dtFeatures(before, after, piece4, y, f);
+  for (int k = 0, off = V3_DT; k < 9; off += DT_COUNT[k], k++) {
+    const int b = (int)std::floor(f[k] / DT_WIDTH[k]);
+    addRow(h, off + std::max(0, std::min(b, DT_COUNT[k] - 1)));
+  }
+}
+
 // The learned rollout's argmax over the placements (linear or nnue, from the weights file);
 // `next` is the piece after this one in the sequence (an nnue v2 input).
 static LockPlacement pickLearned(const GameState &state, const Piece *piece, int next,
@@ -364,8 +396,14 @@ static LockPlacement pickLearned(const GameState &state, const Piece *piece, int
             }
           }
       }
+      if (nnueVersion == 3) {
+        rows20(board, after);
+        pieceRows(piece, placements[i], piece4);
+        addDescriptions3(h.data(), before, after, piece4, placements[i].y);
+      }
       addRow(h.data(), inCleared + cleared);
-      s = nnueOut(h.data(), z.data());    } else {
+      s = nnueOut(h.data(), z.data());
+    } else {
       rows20(board, after);
       pieceRows(piece, placements[i], piece4);
       float f[9];
