@@ -398,3 +398,50 @@ def test_expected_regret():
     mask = torch.tensor([[True, True, False], [True, True, True]])
     # row 1: p = (.5, .5) over regrets (0, 4) -> 2; row 2: almost all mass on a death (capped 100)
     assert expected_regret(s, r, mask).item() == pytest.approx((2 + 100 * (1 - 2e-4)) / 2, rel=1e-3)
+
+
+# A level-28 position at 229 lines: a first placement that clears a line reaches level 29, where
+# pieces fall faster, so the second piece's legal placements differ from level 28's. The policy
+# shortlist used to enumerate them at the root level, and the driver rejected such pairs
+# ("illegal second placement"), which killed GPU game threads (12-08).
+LEVEL_UP = {"board": "0" * 180 + "11100110001111111110", "level": 28, "lines": 229, "cur_piece": 5,
+            "next_piece": 0, "timeline": "X....."}  # fmt: skip
+
+
+@pytest.mark.engine
+def test_level_change_pairs_cpu_and_gpu_agree(tmp_path):
+    M.save(M.Net(channels=8, hidden=16), tmp_path / "net.pt")
+    random_nnue2(tmp_path / "r.txt", 0, 32, 8, version=3)
+    every = dict(device="cpu", playouts=4, length=3, firsts=99, breadth=9999, cap=9999)  # all pairs
+    cpu = OwnSearch(tmp_path / "net.pt", tmp_path / "r.txt", **every)
+    gpu = OwnSearch(tmp_path / "net.pt", f"gpu:{tmp_path / 'r.txt'}", **every)
+    try:
+        a, b = cpu(LEVEL_UP), gpu(LEVEL_UP)
+        pairs = cpu.last["rec"]["pairs"]
+        assert a == b and len(pairs) > 100
+        assert any(k == "1|6|17" for k, _, _ in pairs)  # the line clear that reaches level 29
+    finally:
+        cpu.close()
+        gpu.close()
+
+
+@pytest.mark.engine
+def test_gpu_protocol_error_is_reported(tmp_path):
+    """A failing GPU request ends with an error header, not a JSON line in the binary stream;
+    the driver stays usable."""
+    from stackkit_net.engine import EngineError
+    from stackkit_net.own_search import GpuRollout
+
+    random_nnue2(tmp_path / "r.txt", 0, 16, 0, version=3)
+    d = Driver(None, GpuRollout(tmp_path / "r.txt", "cpu"))
+    p = positions(1)[0]
+    seqs = "".join(map(str, sample_sequences(p["next_piece"], 5, 4, 0).ravel()))
+    try:
+        with pytest.raises(EngineError, match="illegal first placement"):
+            d(pipe(p, f"3,9,0,0,0,0|gpu|{seqs}|", 5, 3))
+        sr = d(pipe(p, "sr|sr|canonical|", 5, 3))  # still answers
+        k, s = sr["pairs"][0][0], sr["second"][0]
+        rec = d(pipe(p, f"{k.replace('|', ',')},{s.replace('|', ',')}|gpu|{seqs}|", 5, 3))
+        assert len(rec["s"]) == 5
+    finally:
+        d.close()

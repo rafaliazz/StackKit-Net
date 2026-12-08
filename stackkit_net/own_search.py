@@ -549,9 +549,14 @@ class Driver:
         while True:
             t0 = time.perf_counter()
             kind, live, n = np.frombuffer(self._read(12), dtype=np.int32)
+            if kind == -1:  # the request failed: a JSON error message of `live` bytes follows
+                t["transfer_s"] += time.perf_counter() - t0
+                raise EngineError(f"own_search: {json.loads(self._read(int(live)))['error']}")
             if kind == 0:
                 t["transfer_s"] += time.perf_counter() - t0
                 return
+            if kind != 1 or live < 0 or n < 0:
+                raise EngineError(f"own_search: bad step header {(kind, live, n)}")
             counts = np.frombuffer(self._read(4 * live), dtype=np.int32)
             bits = np.frombuffer(self._read(25 * n), dtype=np.uint8).reshape(n, 25)
             idx = np.frombuffer(self._read(2 * V3_EXTRAS * n), dtype=np.int16).reshape(n, V3_EXTRAS)
@@ -764,19 +769,20 @@ class OwnSearch:
         logits = dict(zip(c1["keys"], map(float, logit1), strict=True))
         lp1 = torch.as_tensor(logit1).log_softmax(0).numpy()
         keep = np.argsort(-lp1, kind="stable")[: self.firsts]
-        # second placements on each kept afterstate (move generation at the root level, as the
-        # driver and StackRabbit's searchDepth2 do)
+        # second placements on each kept afterstate: move generation at the level AFTER the first
+        # placement (fastMoveSearch falls at that level's gravity, as in the driver and
+        # StackRabbit's searchDepth2; the input timeline is the same at every level)
         groups, boards, dts, lvls, lines = [], [], [], [], []
         for i in keep:
             board = board_string(first[i][2])
-            sec = self.af(board, lv, ln + first[i][1], p["next_piece"], p["timeline"])
+            lv2 = level_after(lv, ln, first[i][1])
+            sec = self.af(board, lv2, ln + first[i][1], p["next_piece"], p["timeline"])
             if not sec:
                 continue
             c2, b2, dt2 = self._cands(board, sec)
             groups.append((c1["keys"][i], lp1[i], c2["keys"]))
             boards.append(b2)
             dts.append(dt2)
-            lv2 = level_after(lv, ln, first[i][1])
             lvls.append(torch.full((len(sec),), lv2, dtype=torch.long))
             cl2 = torch.as_tensor(c2["cleared"]).long()
             lines.append((torch.full((len(sec),), ln + first[i][1], dtype=torch.long), cl2))

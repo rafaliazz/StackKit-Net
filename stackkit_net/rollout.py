@@ -131,9 +131,11 @@ def candidate_inputs(d: dict, ci: np.ndarray, pi: np.ndarray, device):
 
 
 @torch.inference_mode()
-def distill(ckpt, dirs, cache: Path, device: str, batch: int = 16384) -> None:
+def distill(ckpt, dirs, cache: Path, device: str, batch: int = 4096) -> None:
     """Policy logits and values (float16) of the network for every candidate, one .npy each
     per chunk (the values serve as teacher-free ratings of DAgger chunks: regret targets)."""
+    if str(device).startswith("cuda"):  # an out-of-memory error, not a spill into host RAM
+        torch.cuda.set_per_process_memory_fraction(0.9)
     net = M.load(ckpt, device)
     if net.config.get("depth0"):
         raise ValueError("needs a net without the depth-0 input")

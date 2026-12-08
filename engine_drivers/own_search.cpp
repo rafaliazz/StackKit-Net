@@ -708,7 +708,8 @@ static const size_t INPUT_THREADS = 8; // threads building GPU rollout inputs
 
 static void writeBin(const void *p, size_t n) { std::cout.write((const char *)p, (std::streamsize)n); }
 
-// The GPU choice for every live playout of a step (rollout "gpu"): writes
+// The GPU choice for every live playout of a step (rollout "gpu"). A failed request ends with
+// int32 {-1, length, 0} and a JSON error message of that length instead (main). Writes
 //   int32 {1, live, candidates}, int32 count per live playout, uint8 cells[candidates][25],
 //   int16 indices[candidates][51]   (v3Inputs)
 //   [rollout "gpucheck" only: float64 scores[candidates] of the weights file's network, here]
@@ -996,6 +997,16 @@ static std::string run(const std::string &line) {
          + ",\"rows\":" + jsonList(out.rows) + ",\"states\":" + jsonList(out.states) + tail;
 }
 
+// Whether a request asks for GPU steps (rollout "gpu" or "gpucheck"): its caller then reads binary
+// step headers, so an error must come as a header too, never as a JSON line.
+static bool gpuRequest(const std::string &line) {
+  std::vector<std::string> f;
+  std::stringstream ss(line.size() > 201 ? line.substr(201) : "");
+  for (std::string x; std::getline(ss, x, '|');)
+    f.push_back(x);
+  return f.size() > 11 && (f[11] == "gpu" || f[11] == "gpucheck");
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
   _setmode(_fileno(stdout), _O_BINARY); // GPU step blocks are binary; lines end in \n only
@@ -1013,6 +1024,14 @@ int main(int argc, char **argv) {
       continue;
     auto t0 = std::chrono::steady_clock::now();
     std::string result = run(line);
+    if (result.rfind("{\"error\"", 0) == 0 && gpuRequest(line)) {
+      // int32 {-1, message length, 0}, then the message (the JSON error object) as bytes
+      const int32_t hdr[3] = {-1, (int32_t)result.size(), 0};
+      writeBin(hdr, sizeof(hdr));
+      writeBin(result.data(), result.size());
+      std::cout.flush();
+      continue;
+    }
     if (result.rfind("{\"error\"", 0) != 0) {
       char ms[48];
       snprintf(ms, sizeof(ms), ",\"ms\":%.3f}",
