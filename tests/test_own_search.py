@@ -445,3 +445,100 @@ def test_gpu_protocol_error_is_reported(tmp_path):
         assert len(rec["s"]) == 5
     finally:
         d.close()
+
+
+def constructed_positions(n: int, seed: int = 0) -> list[dict]:
+    """Boards at the rule edges: level transitions with faster gravity (18 -> 19 at 130 lines,
+    28 -> 29 at 230), killscreen (29), both timelines, low to near-top-out stacks, each row with
+    one or two gaps so that placements clear lines."""
+    rng = np.random.default_rng(seed)
+    cases = [(18, 129), (18, 128), (19, 139), (28, 229), (28, 228), (29, 230), (29, 301), (18, 0)]
+    out = []
+    for k in range(n):
+        level, lines = cases[k % len(cases)]
+        height = int(rng.integers(0, 19))
+        rows = ["0" * 10] * (20 - height)
+        for _ in range(height):
+            r = ["1"] * 10
+            for c in rng.choice(10, size=int(rng.integers(1, 3)), replace=False):
+                r[c] = "0"
+            rows.append("".join(r))
+        out.append({"board": "".join(rows), "level": level, "lines": lines,
+                    "cur_piece": int(rng.integers(7)), "next_piece": int(rng.integers(7)),
+                    "timeline": "X....." if k % 2 else "X..."})  # fmt: skip
+    return out
+
+
+def teacher_positions(n: int) -> list[dict]:
+    """Up to n positions of the teacher dataset in $STACKKIT_TEACHER_DATA (e.g. data/v1), if set."""
+    import os
+    from pathlib import Path
+
+    from stackkit_net.data.generate import read_records
+
+    root = os.environ.get("STACKKIT_TEACHER_DATA")
+    if not root or not Path(root).exists():
+        return []
+    out = []
+    for r in read_records(Path(root)):
+        if len(out) >= n:
+            break
+        out.append({"board": r["board"], "level": r["level"], "lines": r["lines"],
+                    "cur_piece": r["curPiece"], "next_piece": r["nextPiece"],
+                    "timeline": r["timeline"]})  # fmt: skip
+    return out
+
+
+@pytest.mark.engine
+def test_policy_shortlist_lists_exactly_the_legal_pairs():
+    """Over thousands of positions (constructed rule edges, plus teacher positions when
+    $STACKKIT_TEACHER_DATA is set): the pairs the driver offers the policy shortlist are exactly
+    StackRabbit's own legal pairs (searchDepth2 via the "sr" shortlist), and every pair the
+    caller picks is played. Fails on the first mismatch, with the position."""
+    seen = {}
+
+    def everything(kind, b):  # expand every first placement, pick every pair
+        seen.setdefault(kind, []).append(b)
+        if kind == 2:
+            return np.arange(len(b["keys"]))
+        return [(j, i) for j, c in enumerate(b["counts"]) for i in range(c)]
+
+    ps = constructed_positions(1500) + teacher_positions(2000)
+    d = Driver(None, shortlister=everything)
+    try:
+        for p in ps:
+            seen.clear()
+            a = d(pipe(p, "policy|sr|" + "0" * 2 + "|", 1, 1, 9999))
+            firsts = seen[2][0]["keys"]
+            sec = seen[3][0]
+            offered, at = set(), 0
+            for j, c in enumerate(sec["counts"]):
+                offered |= {(firsts[j], k) for k in sec["keys"][at : at + c]}
+                at += c
+            b = d(pipe(p, "sr|sr|canonical|", 1, 1, 9999))
+            legal = {(k, s) for (k, _, _), s in zip(b["pairs"], b["second"], strict=True)}
+            assert offered == legal, (p, offered ^ legal)
+            assert {(k, s) for (k, _, _), s in zip(a["pairs"], a["second"], strict=True)} == legal
+    finally:
+        d.close()
+    assert len(ps) >= 1500
+
+
+@pytest.mark.engine
+def test_policy_shortlist_plays_at_the_rule_edges(tmp_path):
+    """The full own search (policy shortlist, C++ and GPU-lockstep rollouts) on constructed
+    rule-edge positions: never an engine error, and both paths give the same ratings."""
+    M.save(M.Net(channels=8, hidden=16), tmp_path / "net.pt")
+    random_nnue2(tmp_path / "r.txt", 0, 16, 8, version=3)
+    kw = dict(device="cpu", playouts=4, length=3)
+    cpu = OwnSearch(tmp_path / "net.pt", tmp_path / "r.txt", **kw)
+    gpu = OwnSearch(tmp_path / "net.pt", f"gpu:{tmp_path / 'r.txt'}", **kw)
+    from stackkit_net.own_search import GpuRollout
+
+    gpu.driver.scorer = GpuRollout(tmp_path / "r.txt", "cpu", precision="fp64")  # exact parity
+    try:
+        for p in constructed_positions(120, seed=1):
+            assert cpu(p) == gpu(p), p
+    finally:
+        cpu.close()
+        gpu.close()

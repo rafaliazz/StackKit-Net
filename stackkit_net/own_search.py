@@ -44,11 +44,11 @@ import numpy as np
 import torch
 from torch import nn
 
-from stackkit_net.data.pack import DT_NAMES, candidates
-from stackkit_net.engine import Afterstates, EngineError, binary, encode_request
+from stackkit_net.data.pack import DT_NAMES
+from stackkit_net.engine import EngineError, binary, encode_request
 from stackkit_net.hybrid import aggregate, leaf_inputs
 from stackkit_net.nn import model as M
-from stackkit_net.nn.search import TRANSITION, level_after
+from stackkit_net.nn.search import TRANSITION
 
 HEADER = "own-rollout linear 1"
 N_DT = len(DT_NAMES)
@@ -526,12 +526,16 @@ class Driver:
     With rollout "gpu" or "gpucheck" in the request, the driver stops at every playout step with
     all candidates of all live playouts (own_search.cpp, chooseGpu); `scorer(bits, idx, counts,
     here)` returns one choice per live playout (`here`: the driver's own scores, gpucheck only).
-    Pipes are binary; `timing` accumulates the seconds spent in the scorer and in the transfer."""
+    With PAIRS "policy", the driver lists the legal first placements and then the legal second
+    placements of the chosen ones (own_search.cpp, policyPairs); `shortlister(kind, block)` answers
+    with indices (kind 2: firsts to expand; kind 3: pairs as (expanded index, second index)), so
+    legality is decided by the driver alone. Pipes are binary; `timing` accumulates the seconds
+    spent in the scorer and in the transfer."""
 
-    def __init__(self, weights=None, scorer=None):
+    def __init__(self, weights=None, scorer=None, shortlister=None):
         args = [str(binary("own_search"))] + ([str(weights)] if weights else [])
         self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-        self.scorer = scorer
+        self.scorer, self.shortlister = scorer, shortlister
         self.timing = {"score_s": 0.0, "transfer_s": 0.0, "steps": 0, "candidates": 0}
 
     def close(self) -> None:
@@ -541,8 +545,22 @@ class Driver:
     def _read(self, n: int) -> bytes:
         b = self.proc.stdout.read(n)
         if len(b) != n:
-            raise EngineError("own_search exited during a GPU step")
+            raise EngineError("own_search exited during a binary exchange")
         return b
+
+    def _placements(self, n: int) -> dict:
+        """A policy block of n placements: keys "rot|x|y", packed cells, cleared, raw D-T."""
+        keys = np.frombuffer(self._read(3 * n), dtype=np.int8).reshape(n, 3)
+        return {"keys": [f"{r}|{x}|{y}" for r, x, y in keys.tolist()],
+                "bits": np.frombuffer(self._read(25 * n), dtype=np.uint8).reshape(n, 25),
+                "cleared": np.frombuffer(self._read(n), dtype=np.uint8),
+                "dt": np.frombuffer(self._read(36 * n), np.float32).reshape(n, 9)}  # fmt: skip
+
+    def _block(self, kind: int, k: int, n: int) -> dict:
+        if kind == 2:  # the first placements
+            return self._placements(k)
+        counts, levels, lines = (np.frombuffer(self._read(4 * k), dtype=np.int32) for _ in range(3))
+        return {"counts": counts, "level": levels, "lines": lines} | self._placements(n)
 
     def _steps(self, check: bool) -> None:
         t = self.timing
@@ -555,6 +573,12 @@ class Driver:
             if kind == 0:
                 t["transfer_s"] += time.perf_counter() - t0
                 return
+            if kind in (2, 3) and live >= 0 and n >= 0:  # policy shortlist: answer with indices
+                block = self._block(int(kind), int(live), int(n))
+                ans = np.asarray(self.shortlister(int(kind), block), dtype=np.int16).ravel()
+                self.proc.stdin.write(np.int32(len(ans)).tobytes() + ans.tobytes())
+                self.proc.stdin.flush()
+                continue
             if kind != 1 or live < 0 or n < 0:
                 raise EngineError(f"own_search: bad step header {(kind, live, n)}")
             counts = np.frombuffer(self._read(4 * live), dtype=np.int32)
@@ -574,8 +598,8 @@ class Driver:
     def __call__(self, line: str) -> dict:
         self.proc.stdin.write(line.encode() + b"\n")
         self.proc.stdin.flush()
-        mode = line.split("|")[-3]
-        if mode in ("gpu", "gpucheck"):
+        pairs, mode = line.split("|")[-4:-2]
+        if mode in ("gpu", "gpucheck") or pairs == "policy":
             self._steps(mode == "gpucheck")
         r = json.loads(self.proc.stdout.readline() or b'{"error":"own_search exited"}')
         if "error" in r:
@@ -713,7 +737,6 @@ class OwnSearch:
             self.driver = Driver(None, GpuRollout(str(rollout)[4:], self.device, self.lock))
         else:
             self.driver = Driver(None if self.sr_rollout else rollout)
-        self.af = Afterstates().__enter__()
         self.playouts, self.length, self.breadth = playouts, length, breadth
         self.firsts, self.cap, self.seed = firsts, cap, seed
         self.shortlist, self.sequences = shortlist, sequences
@@ -722,7 +745,6 @@ class OwnSearch:
 
     def close(self) -> None:
         self.driver.close()
-        self.af.__exit__()
 
     @torch.inference_mode()
     def _logits(self, boards, feats_list, dt) -> list[np.ndarray]:
@@ -746,60 +768,44 @@ class OwnSearch:
                 out.append(self.net.expected_value(vout).float().cpu())
         return torch.cat(out).numpy() if out else np.zeros(0, dtype=np.float32)
 
-    def _cands(self, board: str, placements: list):
-        c = candidates({"board": board}, placements)
-        return c, M.unpack_boards(torch.as_tensor(c["bits"])), torch.as_tensor(c["dt"])
-
-    def policy_pairs(self, p: dict) -> tuple[list, dict[str, float]]:
-        """-> (pairs [(score, first key, second key)], first-placement logits)."""
-        lv, ln, tlen = p["level"], p["lines"], len(p["timeline"])
-        first = self.af(p["board"], lv, ln, p["cur_piece"], p["timeline"])
-        if not first:
-            return [], {}
-        c1, b1, dt1 = self._cands(p["board"], first)
-        m = len(first)
-
-        def full(v, k):
-            return torch.full((k,), v, dtype=torch.long)
-
-        cl1 = torch.as_tensor(c1["cleared"]).long()
-        f1 = M.candidate_features(full(p["next_piece"], m), full(lv, m), full(ln, m),
-                                  full(tlen, m), cl1)  # fmt: skip
-        (logit1,) = self._logits(b1, [f1], dt1)
-        logits = dict(zip(c1["keys"], map(float, logit1), strict=True))
-        lp1 = torch.as_tensor(logit1).log_softmax(0).numpy()
-        keep = np.argsort(-lp1, kind="stable")[: self.firsts]
-        # second placements on each kept afterstate: move generation at the level AFTER the first
-        # placement (fastMoveSearch falls at that level's gravity, as in the driver and
-        # StackRabbit's searchDepth2; the input timeline is the same at every level)
-        groups, boards, dts, lvls, lines = [], [], [], [], []
-        for i in keep:
-            board = board_string(first[i][2])
-            lv2 = level_after(lv, ln, first[i][1])
-            sec = self.af(board, lv2, ln + first[i][1], p["next_piece"], p["timeline"])
-            if not sec:
-                continue
-            c2, b2, dt2 = self._cands(board, sec)
-            groups.append((c1["keys"][i], lp1[i], c2["keys"]))
-            boards.append(b2)
-            dts.append(dt2)
-            lvls.append(torch.full((len(sec),), lv2, dtype=torch.long))
-            cl2 = torch.as_tensor(c2["cleared"]).long()
-            lines.append((torch.full((len(sec),), ln + first[i][1], dtype=torch.long), cl2))
-        if not groups:
-            return [], logits
-        b2, dt2, lv2 = torch.cat(boards), torch.cat(dts), torch.cat(lvls)
-        ln2, cl2 = (torch.cat(x) for x in zip(*lines, strict=True))
-        k = len(b2)
-        feats = [M.candidate_features(full(q, k), lv2, ln2, full(tlen, k), cl2) for q in range(7)]
-        per_piece = self._logits(b2, feats, dt2)
-        expected = TRANSITION[p["next_piece"]] @ np.stack(per_piece)  # [k]
+    def _shortlist(self, kind: int, b: dict, p: dict, memo: dict):
+        """The policy shortlist's answers to the driver (Driver.shortlister). Kind 2: score every
+        first placement (next piece known), keep the `firsts` best; kind 3: score every second
+        placement of the kept ones, its logits averaged over the unknown following piece (NES
+        transition table), and pick pairs by log pi(first) + log pi(second | first), at most `cap`
+        per first, `breadth` in all. The driver listed the placements and their states."""
+        n = len(b["keys"])
+        if n == 0:
+            return []
+        boards = M.unpack_boards(torch.as_tensor(np.array(b["bits"])))
+        dt = torch.as_tensor(np.array(b["dt"]))
+        cleared = torch.as_tensor(b["cleared"].astype(np.int64))
+        tlen = torch.full((n,), len(p["timeline"]), dtype=torch.long)
+        if kind == 2:
+            full = lambda v: torch.full((n,), v, dtype=torch.long)  # noqa: E731
+            feats = M.candidate_features(full(p["next_piece"]), full(p["level"]), full(p["lines"]),
+                                         tlen, cleared)  # fmt: skip
+            (logit,) = self._logits(boards, [feats], dt)
+            memo["logits"] = dict(zip(b["keys"], map(float, logit), strict=True))
+            memo["lp1"] = torch.as_tensor(logit).log_softmax(0).numpy()
+            memo["keep"] = np.argsort(-memo["lp1"], kind="stable")[: self.firsts]
+            return memo["keep"]
+        counts = b["counts"].astype(np.int64)
+        level = torch.as_tensor(np.repeat(b["level"], counts).astype(np.int64))
+        lines = torch.as_tensor(np.repeat(b["lines"], counts).astype(np.int64))
+        feats = [M.candidate_features(torch.full((n,), q, dtype=torch.long), level, lines, tlen,
+                                      cleared) for q in range(7)]  # fmt: skip
+        expected = TRANSITION[p["next_piece"]] @ np.stack(self._logits(boards, feats, dt))
         joint, at = [], 0
-        for key1, l1, keys2 in groups:
-            lp2 = torch.as_tensor(expected[at : at + len(keys2)]).log_softmax(0).numpy()
-            joint += [(float(l1 + v), key1, key2) for key2, v in zip(keys2, lp2, strict=True)]
-            at += len(keys2)
-        return select_pairs(joint, self.breadth, self.cap), logits
+        for j, c in enumerate(counts):
+            if c:
+                lp2 = torch.as_tensor(expected[at : at + c]).log_softmax(0).numpy()
+                l1 = memo["lp1"][memo["keep"][j]]
+                joint += [(float(l1 + v), j, i) for i, v in enumerate(lp2)]
+            at += c
+        chosen = select_pairs(joint, self.breadth, self.cap)
+        memo["chosen"] = chosen
+        return [(j, i) for _, j, i in chosen]
 
     def request(self, p: dict, pairs: str) -> str:
         if self.sequences == "canonical":
@@ -815,19 +821,14 @@ class OwnSearch:
 
     def score(self, p: dict) -> dict[str, float]:
         t0 = time.perf_counter()
-        logits: dict[str, float] = {}
-        if self.shortlist == "sr":
-            pairs = "sr"
-        else:
-            chosen, logits = self.policy_pairs(p)
-            if not chosen:  # no legal pair: policy order only
-                self.last = {"pairs": [], "rec": None}
-                return {k: OUTSIDE + v for k, v in logits.items()}
-            pairs = ";".join(f"{a.replace('|', ',')},{b.replace('|', ',')}" for _, a, b in chosen)
+        memo: dict = {"logits": {}}
+        pairs = "sr" if self.shortlist == "sr" else "policy"
+        self.driver.shortlister = lambda kind, b: self._shortlist(kind, b, p, memo)
         t1 = time.perf_counter()
         g0, io0 = self.driver.timing["score_s"], self.driver.timing["transfer_s"]
         rec = self.driver(self.request(p, pairs))
         t2 = time.perf_counter()
+        logits = memo["logits"]
         gpu_s, io_s = self.driver.timing["score_s"] - g0, self.driver.timing["transfer_s"] - io0
         leaf = np.zeros(0, dtype=np.float32)
         if rec["meta"]:

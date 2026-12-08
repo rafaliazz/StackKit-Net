@@ -44,7 +44,8 @@
 // Reads one line per request: the 11 fields of label_batch's pipe string
 //   board|level|lines|cur|next|timeline|playouts|length|breadth|aggression|-1|
 // followed by PAIRS|ROLLOUT|SEQS|, where
-//   PAIRS   = "r,x,y,r,x,y;..." (first and second placement per pair) or "sr"
+//   PAIRS   = "policy" (this driver lists the legal pairs, the caller picks: policyPairs),
+//             "r,x,y,r,x,y;..." (explicit first and second placement per pair) or "sr"
 //   ROLLOUT = "w" (weights file), "wlog" (the same, and "states": level, lines, piece, next
 //             piece and 20 rows of every state the rollout faced in the first 8 playouts of each
 //             pair, for DAgger), "sr", "gpu" (every step's candidates go to the caller, which
@@ -407,6 +408,18 @@ static void addDtRows(Acc *h, const unsigned before[20], const unsigned after[20
 // stackkit_net.own_search.nnue3_extras order (heights, holes, differences, wells, D-T buckets,
 // cleared, band, next).
 static const int V3_EXTRAS = N_DESC + 9 + 3;
+
+// The 200 cells of 20 rows packed as numpy.packbits does (row-major, row 0 = top), appended.
+static void packCells(const unsigned rows[20], std::vector<uint8_t> &bits) {
+  uint8_t packed[25];
+  uint32_t acc = 0; // the 200 cells as one bit stream, 10 per row, most significant first
+  for (int r = 0, have = 0, o = 0; r < 20; r++) {
+    acc = (acc << 10) | (rows[r] & FULL_ROW);
+    for (have += 10; have >= 8; have -= 8)
+      packed[o++] = (uint8_t)(acc >> (have - 8));
+  }
+  bits.insert(bits.end(), packed, packed + 25);
+}
 static void v3Inputs(const GameState &state, const Piece *piece, int next,
                      const std::vector<LockPlacement> &placements, std::vector<uint8_t> &bits,
                      std::vector<int16_t> &idx) {
@@ -434,14 +447,7 @@ static void v3Inputs(const GameState &state, const Piece *piece, int next,
     }
     descIdx(nh, nf, desc);
     dtIdx(before, after, piece4, p.y, dt);
-    uint8_t packed[25];
-    uint32_t acc = 0; // the 200 cells as one bit stream, 10 per row, most significant first
-    for (int r = 0, have = 0, o = 0; r < 20; r++) {
-      acc = (acc << 10) | (after[r] & FULL_ROW);
-      for (have += 10; have >= 8; have -= 8)
-        packed[o++] = (uint8_t)(acc >> (have - 8));
-    }
-    bits.insert(bits.end(), packed, packed + 25);
+    packCells(after, bits);
     for (int k : desc)
       idx.push_back((int16_t)k);
     for (int k : dt)
@@ -829,6 +835,114 @@ struct Pair {
   GameState state;
 };
 
+// Policy shortlist (PAIRS = "policy"): this driver lists every legal placement, from the true
+// states (the second piece on the state after the first placement: its level, lines and gravity),
+// and the caller only scores them and answers with indices, so the caller never decides
+// legality. Per placement: key (int8 rotation, x, y), packed afterstate cells, lines cleared and
+// the 9 raw D-T features (float32, stackkit_net.data.pack.dt_features).
+struct PolicyBlock {
+  std::vector<int8_t> keys;
+  std::vector<uint8_t> bits, cleared;
+  std::vector<float> dt;
+};
+
+static void policyInputs(const GameState &state, const Piece *piece,
+                         const std::vector<LockPlacement> &ps, PolicyBlock &b) {
+  unsigned before[20], after[20], piece4[4];
+  unsigned int board[20];
+  rows20(state.board, before);
+  for (const LockPlacement &p : ps) {
+    const int c = getNewBoardAndLinesCleared(state.board, p, board);
+    rows20(board, after);
+    pieceRows(piece, p, piece4);
+    b.keys.insert(b.keys.end(), {(int8_t)p.rotationIndex, (int8_t)p.x, (int8_t)p.y});
+    packCells(after, b.bits);
+    b.cleared.push_back((uint8_t)c);
+    float f[9];
+    dtFeatures(before, after, piece4, p.y, f);
+    b.dt.insert(b.dt.end(), f, f + 9);
+  }
+}
+
+static void writeBlock(const PolicyBlock &b) {
+  writeBin(b.keys.data(), b.keys.size());
+  writeBin(b.bits.data(), b.bits.size());
+  writeBin(b.cleared.data(), b.cleared.size());
+  writeBin(b.dt.data(), b.dt.size() * sizeof(float));
+}
+
+// The caller's answer: int32 count, then count int16 values.
+static bool readAnswer(std::vector<int16_t> &out) {
+  int32_t k = -1;
+  if (!std::cin.read((char *)&k, sizeof(k)) || k < 0 || k > (1 << 20))
+    return false;
+  out.resize(k);
+  return !k || (bool)std::cin.read((char *)out.data(), (std::streamsize)(k * sizeof(int16_t)));
+}
+
+// The exchange: int32 {2, first placements, 0} + their block; answer: indices of the first
+// placements to expand. int32 {3, expanded, seconds}, int32 count / level / lines after the first
+// placement per expanded one, + the seconds' block (grouped by first); answer: pairs as (index into
+// the expanded list, index into that first's seconds). Returns "" or an error message.
+static std::string policyPairs(const GameState &state, const Piece *cur, const Piece *next,
+                               const char *timeline, const Search &S, std::vector<Pair> &pairs,
+                               std::vector<std::string> &order) {
+  std::vector<LockPlacement> firsts;
+  fastMoveSearch(state, cur, timeline, firsts);
+  PolicyBlock b1;
+  policyInputs(state, cur, firsts, b1);
+  const int32_t h1[3] = {2, (int32_t)firsts.size(), 0};
+  writeBin(h1, sizeof(h1));
+  writeBlock(b1);
+  std::cout.flush();
+  std::vector<int16_t> kept;
+  if (!readAnswer(kept))
+    return "bad answer to the first placements";
+  std::vector<GameState> after1;
+  std::vector<std::vector<LockPlacement>> seconds;
+  std::vector<int32_t> counts, levels, lineCounts;
+  PolicyBlock b2;
+  for (int16_t j : kept) {
+    if (j < 0 || j >= (int)firsts.size())
+      return "first placement index out of range";
+    after1.push_back(advanceGameState(state, firsts[j], &S.root));
+    seconds.emplace_back();
+    fastMoveSearch(after1.back(), next, timeline, seconds.back());
+    policyInputs(after1.back(), next, seconds.back(), b2);
+    counts.push_back((int32_t)seconds.back().size());
+    levels.push_back(after1.back().level);
+    lineCounts.push_back(after1.back().lines);
+  }
+  const int32_t h2[3] = {3, (int32_t)kept.size(), (int32_t)b2.cleared.size()};
+  writeBin(h2, sizeof(h2));
+  writeBin(counts.data(), counts.size() * sizeof(int32_t));
+  writeBin(levels.data(), levels.size() * sizeof(int32_t));
+  writeBin(lineCounts.data(), lineCounts.size() * sizeof(int32_t));
+  writeBlock(b2);
+  std::cout.flush();
+  std::vector<int16_t> chosen;
+  if (!readAnswer(chosen) || chosen.size() % 2)
+    return "bad answer to the pairs";
+  for (size_t q = 0; q < chosen.size(); q += 2) {
+    const int j = chosen[q], i = chosen[q + 1];
+    if (j < 0 || j >= (int)kept.size() || i < 0 || i >= (int)seconds[j].size())
+      return "pair index out of range";
+    const LockPlacement &p1 = firsts[kept[j]], &p2 = seconds[j][i];
+    const GameState &s1 = after1[j];
+    const GameState s2 = advanceGameState(s1, p2, &S.root);
+    const float reward =
+        getLineClearFactor(s1.lines - state.lines, S.root.weights, S.root.shouldRewardLineClears,
+                           state.lines, S.root.lineoutAt29)
+        + getLineClearFactor(s2.lines - s1.lines, S.root.weights, S.root.shouldRewardLineClears,
+                             s1.lines, S.root.lineoutAt29);
+    const std::string k = key(p1.rotationIndex, p1.x, p1.y);
+    if (std::find(order.begin(), order.end(), k) == order.end())
+      order.push_back(k);
+    pairs.push_back({k, key(p2.rotationIndex, p2.x, p2.y), reward, true, s2});
+  }
+  return "";
+}
+
 static std::string run(const std::string &line) {
   std::vector<std::string> f;
   std::stringstream ss(line.size() > 201 ? line.substr(201) : "");
@@ -885,7 +999,12 @@ static std::string run(const std::string &line) {
   // Pairs.
   std::vector<Pair> pairs;
   std::vector<std::string> order;
-  if (f[10] == "sr") { // StackRabbit's shortlist, as hybrid_lookup
+  const bool policy = f[10] == "policy";
+  if (policy) {
+    const std::string err = policyPairs(state, cur, next, rootTimeline, S, pairs, order);
+    if (!err.empty())
+      return "{\"error\":\"" + err + "\"}";
+  } else if (f[10] == "sr") { // StackRabbit's shortlist, as hybrid_lookup
     std::vector<Possibility> possibilities;
     searchDepth2(state, cur, next, -1, -1, rootTimeline, &S.root, possibilities);
     std::unordered_map<std::string, float> lockValueMap; // its iteration order is "order"
@@ -977,7 +1096,7 @@ static std::string run(const std::string &line) {
     return "{\"error\":\"bad GPU choices\"}";
   for (const Run &r : runs)
     emit(r, S, out);
-  if (gpu) { // end of the binary step blocks
+  if (gpu || policy) { // end of the binary blocks
     const int32_t hdr[3] = {0, 0, 0};
     writeBin(hdr, sizeof(hdr));
   }
@@ -997,14 +1116,14 @@ static std::string run(const std::string &line) {
          + ",\"rows\":" + jsonList(out.rows) + ",\"states\":" + jsonList(out.states) + tail;
 }
 
-// Whether a request asks for GPU steps (rollout "gpu" or "gpucheck"): its caller then reads binary
-// step headers, so an error must come as a header too, never as a JSON line.
+// Whether a request uses binary blocks (rollout "gpu" or "gpucheck", or the "policy" shortlist): its
+// caller then reads binary headers, so an error must come as a header too, never as a JSON line.
 static bool gpuRequest(const std::string &line) {
   std::vector<std::string> f;
   std::stringstream ss(line.size() > 201 ? line.substr(201) : "");
   for (std::string x; std::getline(ss, x, '|');)
     f.push_back(x);
-  return f.size() > 11 && (f[11] == "gpu" || f[11] == "gpucheck");
+  return f.size() > 11 && (f[11] == "gpu" || f[11] == "gpucheck" || f[10] == "policy");
 }
 
 int main(int argc, char **argv) {
