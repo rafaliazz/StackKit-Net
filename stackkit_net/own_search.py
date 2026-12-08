@@ -36,6 +36,7 @@ import argparse
 import contextlib
 import json
 import subprocess
+import threading
 import time
 import zlib
 from pathlib import Path
@@ -542,11 +543,45 @@ class Driver:
         self.proc.stdin.close()
         self.proc.wait()
 
+    TIMEOUT_S = 120.0  # no bytes for this long: the driver is killed and the call fails (loudly)
+    BLOCK_END = 0x4B434F42  # own_search.cpp: every binary block ends with this int32
+
     def _read(self, n: int) -> bytes:
-        b = self.proc.stdout.read(n)
+        """Exactly n bytes from the driver; a stall of TIMEOUT_S kills it (EngineError)."""
+        stalled = []
+
+        def stall():
+            stalled.append(True)
+            self.proc.kill()
+
+        timer = threading.Timer(self.TIMEOUT_S, stall)
+        timer.start()
+        try:
+            b = self.proc.stdout.read(n)
+        finally:
+            timer.cancel()
+        if stalled:
+            raise EngineError(f"own_search stalled: no output for {self.TIMEOUT_S:.0f} s (killed)")
         if len(b) != n:
             raise EngineError("own_search exited during a binary exchange")
         return b
+
+    def _readline(self) -> bytes:
+        stalled = []
+        timer = threading.Timer(self.TIMEOUT_S, lambda: (stalled.append(True), self.proc.kill()))
+        timer.start()
+        try:
+            line = self.proc.stdout.readline()
+        finally:
+            timer.cancel()
+        if stalled:
+            raise EngineError(f"own_search stalled: no output for {self.TIMEOUT_S:.0f} s (killed)")
+        return line
+
+    def _end(self) -> None:
+        end = int(np.frombuffer(self._read(4), dtype=np.int32)[0])
+        if end != self.BLOCK_END:
+            raise EngineError(f"own_search: binary stream out of step (block end {end:#x})")
 
     def _placements(self, n: int) -> dict:
         """A policy block of n placements: keys "rot|x|y", packed cells, cleared, raw D-T."""
@@ -575,6 +610,7 @@ class Driver:
                 return
             if kind in (2, 3) and live >= 0 and n >= 0:  # policy shortlist: answer with indices
                 block = self._block(int(kind), int(live), int(n))
+                self._end()
                 ans = np.asarray(self.shortlister(int(kind), block), dtype=np.int16).ravel()
                 self.proc.stdin.write(np.int32(len(ans)).tobytes() + ans.tobytes())
                 self.proc.stdin.flush()
@@ -585,6 +621,7 @@ class Driver:
             bits = np.frombuffer(self._read(25 * n), dtype=np.uint8).reshape(n, 25)
             idx = np.frombuffer(self._read(2 * V3_EXTRAS * n), dtype=np.int16).reshape(n, V3_EXTRAS)
             here = np.frombuffer(self._read(8 * n), dtype=np.float64) if check else None
+            self._end()
             t1 = time.perf_counter()
             choice = np.asarray(self.scorer(bits, idx, counts, here), dtype=np.int16)
             t2 = time.perf_counter()
@@ -601,7 +638,7 @@ class Driver:
         pairs, mode = line.split("|")[-4:-2]
         if mode in ("gpu", "gpucheck") or pairs == "policy":
             self._steps(mode == "gpucheck")
-        r = json.loads(self.proc.stdout.readline() or b'{"error":"own_search exited"}')
+        r = json.loads(self._readline() or b'{"error":"own_search exited"}')
         if "error" in r:
             raise EngineError(f"own_search: {r['error']}")
         return r

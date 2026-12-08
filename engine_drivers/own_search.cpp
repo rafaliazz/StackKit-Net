@@ -68,6 +68,8 @@
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
+#else
+#include <unistd.h>
 #endif
 #include <fstream>
 #include <iostream>
@@ -712,7 +714,19 @@ static void emit(const Run &r, const Search &S, Out &out) {
 
 static const size_t INPUT_THREADS = 8; // threads building GPU rollout inputs
 
-static void writeBin(const void *p, size_t n) { std::cout.write((const char *)p, (std::streamsize)n); }
+// The protocol channel: the process's original stdout. main() points file descriptor 1 at stderr,
+// so the engine's own diagnostic printf output (e.g. move_result.cpp's "PANIK A" board dumps on
+// rare near-top-out placements) can never land inside a binary block or a JSON line. It used to:
+// that desynchronised the GPU protocol and hung game threads (12-08).
+static FILE *proto = stdout;
+static void writeBin(const void *p, size_t n) { fwrite(p, 1, n, proto); }
+static void flushOut() { fflush(proto); }
+// Every binary block ends with this word; the caller checks it, so any desync fails loudly.
+static const int32_t BLOCK_END = 0x4B434F42; // "BOCK"
+static void endBlock() {
+  writeBin(&BLOCK_END, sizeof(BLOCK_END));
+  flushOut();
+}
 
 // The GPU choice for every live playout of a step (rollout "gpu"). A failed request ends with
 // int32 {-1, length, 0} and a JSON error message of that length instead (main). Writes
@@ -748,6 +762,12 @@ static bool chooseGpu(std::vector<Run *> &live, int length, std::vector<int> &ch
     idx.insert(idx.end(), partIdx[t].begin(), partIdx[t].end());
   }
   const int32_t hdr[3] = {1, (int32_t)live.size(), (int32_t)(bits.size() / 25)};
+  long long total = 0;
+  for (int32_t c : counts)
+    total += c;
+  if (bits.size() != 25 * (size_t)hdr[2] || idx.size() != (size_t)V3_EXTRAS * hdr[2]
+      || total != hdr[2])
+    return false; // inconsistent block sizes: the request fails (error header), never a stall
   scored += hdr[2];
   const auto t1 = std::chrono::steady_clock::now();
   out.inputsMs += std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -763,7 +783,7 @@ static bool chooseGpu(std::vector<Run *> &live, int length, std::vector<int> &ch
                   unused, &here);
     writeBin(here.data(), here.size() * sizeof(double));
   }
-  std::cout.flush();
+  endBlock();
   int32_t n = -1;
   std::vector<int16_t> got(live.size());
   if (!std::cin.read((char *)&n, sizeof(n)) || n != (int32_t)live.size()
@@ -894,7 +914,7 @@ static std::string policyPairs(const GameState &state, const Piece *cur, const P
   const int32_t h1[3] = {2, (int32_t)firsts.size(), 0};
   writeBin(h1, sizeof(h1));
   writeBlock(b1);
-  std::cout.flush();
+  endBlock();
   std::vector<int16_t> kept;
   if (!readAnswer(kept))
     return "bad answer to the first placements";
@@ -919,7 +939,7 @@ static std::string policyPairs(const GameState &state, const Piece *cur, const P
   writeBin(levels.data(), levels.size() * sizeof(int32_t));
   writeBin(lineCounts.data(), lineCounts.size() * sizeof(int32_t));
   writeBlock(b2);
-  std::cout.flush();
+  endBlock();
   std::vector<int16_t> chosen;
   if (!readAnswer(chosen) || chosen.size() % 2)
     return "bad answer to the pairs";
@@ -1148,7 +1168,7 @@ int main(int argc, char **argv) {
       const int32_t hdr[3] = {-1, (int32_t)result.size(), 0};
       writeBin(hdr, sizeof(hdr));
       writeBin(result.data(), result.size());
-      std::cout.flush();
+      flushOut();
       continue;
     }
     if (result.rfind("{\"error\"", 0) != 0) {
@@ -1158,7 +1178,9 @@ int main(int argc, char **argv) {
                    .count());
       result += ms;
     }
-    std::cout << result << std::endl;
+    result.push_back('\n');
+    writeBin(result.data(), result.size());
+    flushOut();
   }
   return 0;
 }

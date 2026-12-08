@@ -542,3 +542,31 @@ def test_policy_shortlist_plays_at_the_rule_edges(tmp_path):
     finally:
         cpu.close()
         gpu.close()
+
+
+def test_driver_read_times_out_on_a_stall():
+    """A driver that stops talking is killed after TIMEOUT_S and the call raises EngineError
+    (games.py then replays the game with fresh drivers) instead of hanging."""
+    import subprocess
+    import sys
+
+    from stackkit_net.engine import EngineError
+
+    d = Driver.__new__(Driver)
+    d.proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE)  # fmt: skip
+    d.TIMEOUT_S = 1.0
+    with pytest.raises(EngineError, match="stalled"):
+        d._read(12)
+    assert d.proc.wait(timeout=10) is not None
+
+
+def test_driver_rejects_a_block_without_its_end_word():
+    import io
+
+    from stackkit_net.engine import EngineError
+
+    d = Driver.__new__(Driver)
+    d.proc = type("P", (), {"stdout": io.BytesIO(np.int32(7).tobytes()), "kill": lambda self: 0})()
+    with pytest.raises(EngineError, match="out of step"):
+        d._end()
