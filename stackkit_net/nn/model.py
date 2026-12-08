@@ -142,7 +142,7 @@ class Net(nn.Module):
 
     def pooled(self, boards):
         """Board trunk -> global average and max pooled features [M, 2 * channels]."""
-        x = torch.cat([boards, self.planes.expand(len(boards), -1, -1, -1)], 1)
+        x = torch.cat([boards, self.planes.expand(boards.shape[0], -1, -1, -1)], 1)
         x = self.trunk(self.stem(x))
         return torch.cat([x.mean((2, 3)), x.amax((2, 3))], 1)
 
