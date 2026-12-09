@@ -84,8 +84,13 @@ def main():
         "hybrid_lookup": [f"-I{root / 'src'}", REPO / "engine_drivers/hybrid_lookup.cpp"],
         "own_search": [f"-I{root / 'src'}", REPO / "engine_drivers/own_search.cpp"],
         # loaded into Python: everything static, so it cannot pick up another libstdc++
-        "physics": ["-shared", "-static", "-fPIC", f"-I{root / 'src'}",
-                    REPO / "engine_drivers/physics.cpp"],
+        "physics": [
+            "-shared",
+            "-static",
+            "-fPIC",
+            f"-I{root / 'src'}",
+            REPO / "engine_drivers/physics.cpp",
+        ],
         "teacher_game": [
             f"-I{root / 'src'}",
             f'-DENGINE_COMMIT="{ENGINE_COMMIT}"',
@@ -97,8 +102,15 @@ def main():
     targets = {k: v for k, v in targets.items() if not only or k in only}
     with ThreadPoolExecutor() as pool:
         jobs = [
-            pool.submit(run, gpp, *flags, "-o", build / (LIB if name == "physics" else name + EXE),
-                        *args, env=env)
+            pool.submit(
+                run,
+                gpp,
+                *flags,
+                "-o",
+                build / (LIB if name == "physics" else name + EXE),
+                *args,
+                env=env,
+            )
             for name, args in targets.items()
         ]
         for job in jobs:
