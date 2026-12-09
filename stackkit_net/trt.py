@@ -1,5 +1,5 @@
 """TensorRT engines of the exported networks (stackkit_net.export ONNX files), run on torch CUDA
-tensors and torch's current stream (no other GPU memory package).
+tensors on a stream of its own (no other GPU memory package).
 
 Engines are built once per (ONNX file hash, precision, max batch, TensorRT version) with a dynamic
 batch profile and cached in $STACKKIT_TRT_CACHE (default runs/trt-cache, outside git). FP32 builds
@@ -35,6 +35,7 @@ def tensorrt():
             os.environ["PATH"] = str(d) + os.pathsep + os.environ["PATH"]
         import tensorrt_bindings as trt
 
+        trt.logger = trt.Logger(trt.Logger.WARNING)  # one logger: TensorRT keeps the first
         _trt = trt
     return _trt
 
@@ -66,7 +67,7 @@ class TrtNet:
         data = Path(onnx).read_bytes()
         tag = f"{hashlib.sha256(data).hexdigest()[:16]}-{'fp16' if fp16 else 'fp32'}-{max_batch}"
         path = cache_dir() / f"{Path(onnx).stem}-{tag}-trt{trt.__version__}.engine"
-        logger = trt.Logger(trt.Logger.WARNING)
+        logger = trt.logger
         if not path.exists():
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_suffix(".tmp")
