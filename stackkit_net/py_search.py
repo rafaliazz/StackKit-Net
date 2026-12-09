@@ -13,6 +13,7 @@ feats [N, 18], dt [N, 9]) -> (logit [N], value [N]); both on torch tensors of `d
 
 from __future__ import annotations
 
+import asyncio
 import time
 from pathlib import Path
 
@@ -37,6 +38,61 @@ STATS = ("moves", "leaves", "pairs", "scored", "shortlist_s", "search_s", "rollo
 SHIFTS = torch.arange(9, -1, -1)  # bit 9 = column 0
 
 
+async def _direct(net, *xs):
+    with torch.inference_mode():
+        return net(*xs)
+
+
+def _run(coro):
+    """The result of a search coroutine that never suspends (direct network calls)."""
+    try:
+        coro.send(None)
+    except StopIteration as e:
+        return e.value
+    coro.close()
+    raise RuntimeError("the search suspended outside an event loop")
+
+
+class Batcher:
+    """Network calls of many searches running as asyncio tasks in one thread, gathered into one
+    call per network: `await batcher(net, *xs)` queues a request; once every task that can run has
+    run (a callback queued behind them), each network runs once on all its queued inputs
+    (concatenated; TrtNet splits at its max batch) and every request gets its rows back.
+    Pass as PySearch(net_call=batcher). `calls` / `rows` count the network calls and inputs."""
+
+    def __init__(self):
+        self.pending: dict = {}
+        self.calls = self.rows = 0
+
+    async def __call__(self, net, *xs):
+        fut = asyncio.get_running_loop().create_future()
+        if not self.pending:
+            asyncio.get_running_loop().call_soon(self._flush)
+        self.pending.setdefault(net, []).append((xs, fut))
+        return await fut
+
+    def _flush(self):
+        pending, self.pending = self.pending, {}
+        for net, reqs in pending.items():
+            sizes = [len(xs[0]) for xs, _ in reqs]
+            try:
+                with torch.inference_mode():
+                    out = net(
+                        *(torch.cat(parts) for parts in zip(*(xs for xs, _ in reqs), strict=True))
+                    )
+            except Exception as e:  # every waiting search fails with it
+                for _, fut in reqs:
+                    fut.set_exception(e)
+                continue
+            parts = [o.split(sizes) for o in (out if isinstance(out, tuple) else (out,))]
+            for k, (_, fut) in enumerate(reqs):
+                fut.set_result(
+                    tuple(p[k] for p in parts) if isinstance(out, tuple) else parts[0][k]
+                )
+            self.calls += 1
+            self.rows += sum(sizes)
+
+
 def load_nets(export_dir, fp16: bool = False, rollout_batch: int = 65536, pv_batch: int = 4800):
     """TensorRT engines of runs/export-style ONNX files: (rollout, policy/value)."""
     from stackkit_net.trt import TrtNet
@@ -50,14 +106,17 @@ class PySearch:
     """The own search as an oracle-benchmark agent (callable) and a game agent (evaluate).
 
     rollout_kind: "learned" (the `rollout` network) or "sr" (StackRabbit's pickLockPlacement).
-    Threads may share `rollout`, `pv` (TrtNet is thread-safe) and `physics`."""
+    Threads may share `rollout`, `pv` (TrtNet is thread-safe) and `physics`. `ascore` is the
+    search as a coroutine; with net_call=Batcher() many of them share network calls (asyncio)."""
 
     def __init__(self, rollout, pv, rollout_kind: str = "learned", device: str = "cuda",
                  playouts: int = 400, length: int = 6, breadth: int = 12, firsts: int = 8,
-                 cap: int = 3, seed: int = 0, physics: Physics | None = None):  # fmt: skip
+                 cap: int = 3, seed: int = 0, physics: Physics | None = None,
+                 net_call=None):  # fmt: skip
         if rollout_kind not in ("learned", "sr"):
             raise ValueError(f"rollout_kind {rollout_kind!r}")
         self.rollout, self.pv, self.kind = rollout, pv, rollout_kind
+        self.call = net_call or _direct
         self.device = torch.device(device)
         self.ph = physics or Physics()
         self.playouts, self.length, self.breadth = playouts, length, breadth
@@ -78,17 +137,15 @@ class PySearch:
         r = self._t(rows.astype(np.int32), torch.int32)
         return ((r[:, :, None] >> SHIFTS.to(self.device, torch.int32)) & 1).reshape(len(r), 200)
 
-    @torch.inference_mode()
-    def _pv(self, rows, feats, dt, reps: int = 1):
+    async def _pv(self, rows, feats, dt, reps: int = 1):
         """(logit, value) as float32 numpy; boards from rows, repeated `reps` times (feats has
         reps * n rows: one feature set after the other)."""
         boards = self._cells(rows).float().reshape(-1, 1, 20, 10).repeat(reps, 1, 1, 1)
         dt = self._t(dt, torch.float32).repeat(reps, 1)
-        logit, value = self.pv(boards, feats.to(self.device), dt)
+        logit, value = await self.call(self.pv, boards, feats.to(self.device), dt)
         return logit.float().cpu().numpy(), value.float().cpu().numpy()
 
-    @torch.inference_mode()
-    def _choose(self, L: dict, level, nxt) -> np.ndarray:
+    async def _choose(self, L: dict, level, nxt) -> np.ndarray:
         """The learned rollout's argmax per state (first on a tie, as the driver): L from
         list_placements (every count > 0), level and next piece per state."""
         cnt = L["count"].astype(np.int64)
@@ -96,7 +153,8 @@ class PySearch:
         rep = lambda a: self._t(np.repeat(a, cnt))  # noqa: E731
         idx = nnue3_extras(cells, self._t(L["cleared"]), rep(band(level)), rep(nxt),
                            self._t(L["dt"], torch.float32))  # fmt: skip
-        s = self.rollout(cells.float(), idx).float()
+        # compact inputs (uint8 cells, int16 indices): TrtNet widens them per chunk
+        s = (await self.call(self.rollout, cells.to(torch.uint8), idx.to(torch.int16))).float()
         k, w = len(cnt), int(cnt.max())
         row = torch.repeat_interleave(torch.arange(k, device=s.device), self._t(cnt).to(s.device))
         col = (
@@ -108,7 +166,7 @@ class PySearch:
 
     # --- search --------------------------------------------------------------------------------
 
-    def _pairs(self, p: dict, addr: int, s0, logits: dict):
+    async def _pairs(self, p: dict, addr: int, s0, logits: dict):
         """Policy shortlist (own_search.OwnSearch._shortlist): -> pairs [(key, reward, 1)], order,
         the states after each pair."""
         ph, tlen = self.ph, len(p["timeline"])
@@ -122,7 +180,7 @@ class PySearch:
         feats = M.candidate_features(full(p["next_piece"], n), full(p["level"], n),
                                      full(p["lines"], n), tl(n),
                                      torch.as_tensor(F["cleared"].astype(np.int64)))  # fmt: skip
-        logit, _ = self._pv(F["after"], feats, F["dt"])
+        logit, _ = await self._pv(F["after"], feats, F["dt"])
         logits.update(zip(keys, map(float, logit), strict=True))
         lp1 = torch.as_tensor(logit).log_softmax(0).numpy()
         keep = np.argsort(-lp1, kind="stable")[: self.firsts]
@@ -140,7 +198,7 @@ class PySearch:
             cl = torch.as_tensor(S["cleared"].astype(np.int64))
             feats = torch.cat([M.candidate_features(full(q, m), level, lines, tl(m), cl)
                                for q in range(7)])  # fmt: skip
-            logit2, _ = self._pv(S["after"], feats, S["dt"], reps=7)
+            logit2, _ = await self._pv(S["after"], feats, S["dt"], reps=7)
             expected = TRANSITION[p["next_piece"]] @ logit2.reshape(7, m)
             at = 0
             for j, c in enumerate(counts):
@@ -161,7 +219,7 @@ class PySearch:
         self.last["second"] = [f"{r}|{x}|{y}" for r, x, y in S["key"][flat].tolist()]
         return pairs, order, s2
 
-    def _playouts(self, addr: int, s2, seqs: np.ndarray) -> dict:
+    async def _playouts(self, addr: int, s2, seqs: np.ndarray) -> dict:
         """Every pair's playouts along `seqs` [playouts, length + 1], all advancing one move per
         round (own_search.cpp playAll). -> record fields s, reward, meta, rows, dt, scored."""
         ph, length, mode = self.ph, self.length, LEARNED if self.kind == "learned" else SR
@@ -194,7 +252,7 @@ class PySearch:
             else:
                 t = time.perf_counter()
                 sub = {k: L[k] for k in ("after", "cleared", "dt")} | {"count": cnt[~dead]}
-                choice = self._choose(sub, state["level"][alive], seq[alive, i + 1])
+                choice = await self._choose(sub, state["level"][alive], seq[alive, i + 1])
                 gpu_s += time.perf_counter() - t
             pick = off + choice
             if i == length - 1:
@@ -213,16 +271,19 @@ class PySearch:
                 "scored": scored, "rollout_gpu_s": gpu_s}  # fmt: skip
 
     def score(self, p: dict) -> dict[str, float]:
+        return _run(self.ascore(p))
+
+    async def ascore(self, p: dict) -> dict[str, float]:
         t0 = time.perf_counter()
         # `root` keeps the bytes at `addr` alive through the search
         root, addr, s0, _ = self.ph.root(p["board"], p["level"], p["lines"], p["timeline"])
         logits: dict = {}
         self.last = {}
-        pairs, order, s2 = self._pairs(p, addr, s0, logits)
+        pairs, order, s2 = await self._pairs(p, addr, s0, logits)
         t1 = time.perf_counter()
         seqs = sample_sequences(p["next_piece"], self.playouts, self.length + 1,
                                 position_seed(p, self.seed))  # fmt: skip
-        rec = self._playouts(addr, s2, seqs) | {"pairs": pairs, "order": order,
+        rec = await self._playouts(addr, s2, seqs) | {"pairs": pairs, "order": order,
                                                 "n": self.playouts}  # fmt: skip
         t2 = time.perf_counter()
         leaf = np.zeros(0, np.float32)
@@ -230,7 +291,7 @@ class PySearch:
             level, lines, nxt, cleared, _ = (torch.as_tensor(c) for c in rec["meta"].T)
             tlen = torch.full_like(level, len(p["timeline"]))
             feats = M.candidate_features(nxt, level, lines, tlen, cleared)
-            _, leaf = self._pv(rec["rows"][:, 20:40], feats, rec["dt"])
+            _, leaf = await self._pv(rec["rows"][:, 20:40], feats, rec["dt"])
         ratings = aggregate(rec, leaf.astype(np.float32))
         t3 = time.perf_counter()
         out = {k: OUTSIDE + v for k, v in logits.items() if k not in ratings} | ratings

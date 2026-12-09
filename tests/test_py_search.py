@@ -45,7 +45,7 @@ def torch_nets(tmp_path):
     M.save(M.Net(channels=8, hidden=16), tmp_path / "net.pt")
     random_nnue2(tmp_path / "r.txt", 0, 32, 8, version=3)
     g = RolloutGraph(tmp_path / "r.txt").double()  # the driver's middle layers are float64
-    return (lambda c, i: g(c.double(), i)), PolicyValueGraph(tmp_path / "net.pt").eval()
+    return (lambda c, i: g(c.double(), i.long())), PolicyValueGraph(tmp_path / "net.pt").eval()
 
 
 @pytest.mark.engine
@@ -122,3 +122,29 @@ def test_trt_engines_match_torch(tmp_path, monkeypatch):
     with torch.no_grad():
         lr, vr = PolicyValueGraph(tmp_path / "net.pt")(boards, feats, dt)
     assert torch.allclose(lo.cpu(), lr, atol=1e-3) and torch.allclose(vo.cpu(), vr, atol=1e-2)
+
+
+@pytest.mark.engine
+@pytest.mark.physics
+@pytest.mark.parametrize("kind", ["learned", "sr"])
+def test_batched_searches_match_one_by_one(tmp_path, kind):
+    """Searches run as asyncio tasks sharing network calls (Batcher) rate as each run alone."""
+    import asyncio
+
+    from stackkit_net.py_search import Batcher, PySearch
+
+    rollout, pv = torch_nets(tmp_path)
+    kw = dict(device="cpu", playouts=20, length=3)
+    ps = positions(8) + constructed_positions(8, seed=3)
+    alone = [PySearch(rollout, pv, kind, **kw)(p) for p in ps]
+    batcher = Batcher()
+    agents = [PySearch(rollout, pv, kind, net_call=batcher, **kw) for _ in ps]
+
+    async def all_at_once():
+        return await asyncio.gather(*(a.ascore(p) for a, p in zip(agents, ps, strict=True)))
+
+    for got, ref in zip(asyncio.run(all_at_once()), alone, strict=True):
+        # batch composition changes float rounding in the networks only
+        assert got.keys() == ref.keys() and max(got, key=got.get) == max(ref, key=ref.get)
+        assert max(abs(got[k] - ref[k]) for k in ref) <= 0.01
+    assert batcher.calls < sum(a.stats["moves"] for a in agents) * 3  # calls were shared
