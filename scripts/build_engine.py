@@ -2,7 +2,8 @@
 
 Engine dir: $STACKKIT_ENGINE_DIR, else <repo>/.engine. Builds into <engine>/build/:
 live_game_server, speed_benchmark, generate_oracle, label_batch, afterstates, teacher_game,
-student_game, oracle_reseed, hybrid_lookup and own_search (from engine_drivers/), then writes
+student_game, oracle_reseed, hybrid_lookup and own_search (from engine_drivers/), the physics
+library (physics.dll / libphysics.so, loaded by stackkit_net.physics), then writes
 build/stackkit_stamp.txt with the commit.
 
 Usage: uv run python scripts/build_engine.py [target ...]   (default: all targets)
@@ -17,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from stackkit_net.engine import ENGINE_COMMIT, ENGINE_REPO, EXE, engine_dir, stamp_path
+from stackkit_net.physics import LIB
 
 REPO = Path(__file__).resolve().parent.parent
 SCOOP_MINGW = Path.home() / "scoop" / "apps" / "mingw" / "current" / "bin"
@@ -81,6 +83,9 @@ def main():
         "oracle_reseed": [f"-I{root / 'src'}", REPO / "engine_drivers/oracle_reseed.cpp"],
         "hybrid_lookup": [f"-I{root / 'src'}", REPO / "engine_drivers/hybrid_lookup.cpp"],
         "own_search": [f"-I{root / 'src'}", REPO / "engine_drivers/own_search.cpp"],
+        # loaded into Python: everything static, so it cannot pick up another libstdc++
+        "physics": ["-shared", "-static", "-fPIC", f"-I{root / 'src'}",
+                    REPO / "engine_drivers/physics.cpp"],
         "teacher_game": [
             f"-I{root / 'src'}",
             f'-DENGINE_COMMIT="{ENGINE_COMMIT}"',
@@ -92,7 +97,8 @@ def main():
     targets = {k: v for k, v in targets.items() if not only or k in only}
     with ThreadPoolExecutor() as pool:
         jobs = [
-            pool.submit(run, gpp, *flags, "-o", build / (name + EXE), *args, env=env)
+            pool.submit(run, gpp, *flags, "-o", build / (LIB if name == "physics" else name + EXE),
+                        *args, env=env)
             for name, args in targets.items()
         ]
         for job in jobs:
