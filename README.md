@@ -150,3 +150,40 @@ Leaf score = `leaf_mix` × V + (1 − `leaf_mix`) × fast eval; with `leaf_mix=0
 (callable) and a game agent (`evaluate`), and `stats` holds the cost split (C++ search, pipe and
 parse, network). A CPU network is too slow for games (about 3 s per move for 4,800 leaves);
 use CUDA.
+
+## Own search (every judgement learned)
+
+`stackkit_net.own_search.OwnSearch(checkpoint, rollout)` is an AlphaGo-style replacement for
+StackRabbit's search harness. The owner prefers learned judgements to hand-made ones. StackRabbit
+supplies only the rules: legal placements, line clears and levels (`engine_drivers/own_search.cpp`
+against the unmodified engine).
+
+- **Shortlist:** the policy head picks the 12 (current, next) pairs by joint log-probability.
+  The second placement's logits are averaged over the unknown following piece (NES transition
+  table). At most 3 pairs share a first placement.
+- **Sequences:** 400 sequences of 6 pieces are sampled from StackRabbit's transition table by our
+  own sampler, seeded per position, so a position always gets the same ratings.
+- **Playout moves:** a fast learned rollout policy in C++. Rollout (A) is linear, per gravity
+  band, on the 9 Dellacherie–Thiery features plus lines cleared. The features are fixed
+  (hand-picked); the weights are learned (listwise KL to the teacher,
+  `python -m stackkit_net.own_search train-rollout OUT.txt --packed DIR ...`). Rollout (B)
+  (`--kind nnue`) has no hand-picked features: a tiny network, 200 afterstate cells plus lines
+  cleared and band, then 64 ReLU units, then a score; its first layer is updated incrementally. It is trained the same way, and the
+  driver reads either kind from the weights file's header. Version 2 (`own-rollout nnue 2`) adds
+  per-column heights and hole counts (input descriptions the owner approved; weights stay
+  learned) and the next piece, a wide incrementally updated accumulator and an optional middle
+  layer. `python -m stackkit_net.rollout train/table` trains on all teacher data, streamed one
+  chunk at a time, distilling the big networks' policy (`--ens`), and compares rollouts on one
+  validation set.
+- **Leaves:** the value head, batched, as in the hybrid. No fast-eval mix.
+
+Two things still come from StackRabbit:
+- Rewards are StackRabbit's line-clear factors (with its death value): they define the rating
+  scale the value head was trained on. Learned rewards need a value head on another scale, such
+  as stage 2's NES points.
+- There are no killscreen early evaluations; every playout runs to its full length or a death.
+
+Test switches (`rollout="sr"`, `shortlist="sr"`, `sequences="canonical"`) put StackRabbit's
+judgements back in. With all three, the driver reproduces `hybrid_lookup`
+(`tests/test_own_search.py`). The only exception is playouts that StackRabbit stops early at a
+killscreen transition.

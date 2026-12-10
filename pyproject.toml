@@ -8,6 +8,10 @@ dependencies = ["numpy>=2.4.6", "torch>=2.8"]
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.6"]
+export = [
+    "onnx>=1.23.2",
+    "onnxruntime>=1.32.0",
+]
 
 # CUDA wheels on Windows (the training laptop), CPU wheels on Linux (CI).
 [tool.uv.sources]
