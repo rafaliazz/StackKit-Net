@@ -17,6 +17,11 @@ in load() order, with that data's `ncand` and `rating` for an alignment check) m
 policy target: policy loss = a * KL(softmax(logp) || student) + (1 - a) * KL(teacher || student),
 a = --soft-weight. Validation then also logs val_kl_soft and selects best.pt on the mixed loss.
 
+--init CKPT fine-tunes from a checkpoint: architecture and input normalisation come from it (the
+architecture flags are ignored); optimizer and LR schedule start fresh, and epoch 0 logs its
+validation before training. With several rounds in the val split (teacher data, DAgger rounds,
+self-play), every epoch also logs the validation of each round as r<ROUND>_val_*.
+
 Usage: python -m stackkit_net.nn.train PACKED [PACKED ...] RUN [--channels 32] [--epochs 10] ...
 """
 
@@ -255,6 +260,7 @@ def parse(argv=None):
     ap.add_argument(
         "--gpu-mem-gb", type=float, default=3.5, help="cap on the CUDA cache; see cap_gpu_memory"
     )
+    ap.add_argument("--init", type=Path, help="fine-tune from this checkpoint")
     ap.add_argument(
         "--resume",
         action="store_true",
@@ -320,6 +326,12 @@ def main(argv=None) -> None:
 
     t0 = time.monotonic()
     train, valid = Data(d, tr_idx, a.device), Data(d, va_idx, a.device)
+    rounds = np.unique(d["round"][va_idx])
+    by_round = (
+        {int(r): Data(d, va_idx[d["round"][va_idx] == r], a.device) for r in rounds}
+        if len(rounds) > 1
+        else {}
+    )
     if a.device == "cuda":
         torch.cuda.synchronize()
     resident_mb = torch.cuda.memory_allocated() / 2**20 if a.device == "cuda" else 0
@@ -332,7 +344,18 @@ def main(argv=None) -> None:
     weights = torch.as_tensor(weights, device=a.device)
     del d, gap  # training reads only the device copies; frees ~1.1 GB of host RAM at 1M
 
-    net = build(a, dt_mean, dt_std).to(a.device)
+    net = M.load(a.init, a.device).train() if a.init else build(a, dt_mean, dt_std).to(a.device)
+
+    def validate() -> dict:
+        row = evaluate(net, valid, a)
+        for r, v in by_round.items():
+            row |= {f"r{r}_{k}": x for k, x in evaluate(net, v, a).items()}
+        return row
+
+    if a.init and not a.resume:
+        row = {"epoch": 0, **validate()}
+        print(json.dumps(row), flush=True)
+        log.write(json.dumps(row) + "\n")
     opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=a.weight_decay)
     epoch_size = a.epoch_size or len(tr_idx)
     steps = a.epochs * -(-epoch_size // a.batch)
@@ -361,7 +384,7 @@ def main(argv=None) -> None:
         secs = time.monotonic() - t
         nb = -(-epoch_size // a.batch)
         row = {"epoch": epoch, **{f"train_{k}": float(v) / nb for k, v in sums.items()}}
-        row |= evaluate(net, valid, a)
+        row |= validate()
         row |= {"epoch_s": round(secs, 2), "s_per_1M": round(secs / epoch_size * 1e6, 1)}
         if a.device == "cuda":
             row["gpu_peak_mb"] = round(torch.cuda.max_memory_allocated() / 2**20)
