@@ -12,6 +12,9 @@ export = [
     "onnx>=1.23.2",
     "onnxruntime>=1.32.0",
 ]
+# TensorRT Python bindings for stackkit_net.trt (Windows laptop); the TensorRT DLLs themselves
+# come from $STACKKIT_TRT_LIBS (the extracted tensorrt_cu13_libs wheel, ~2 GB, kept out of the lock).
+trt = ["tensorrt-cu13-bindings==10.16.1.11; sys_platform == 'win32'"]
 
 # CUDA wheels on Windows (the training laptop), CPU wheels on Linux (CI).
 [tool.uv.sources]
@@ -19,6 +22,12 @@ torch = [
   { index = "pytorch-cu130", marker = "sys_platform == 'win32'" },
   { index = "pytorch-cpu", marker = "sys_platform == 'linux'" },
 ]
+tensorrt-cu13-bindings = { index = "nvidia" }
+
+[[tool.uv.index]]
+name = "nvidia"
+url = "https://pypi.nvidia.com"
+explicit = true
 
 [[tool.uv.index]]
 name = "pytorch-cu130"
@@ -46,5 +55,7 @@ testpaths = ["tests"]
 markers = [
   "engine: needs the built StackRabbit engine (skipped when it is absent)",
   "gpu: needs CUDA (skipped when it is absent)",
+  "physics: needs the built physics library (skipped when it is absent)",
+  "trt: needs TensorRT and CUDA (skipped when absent)",
   "docker: needs the stackkit-oracle Docker image (skipped when it is absent)",
 ]
