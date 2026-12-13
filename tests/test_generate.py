@@ -75,6 +75,8 @@ def test_read_jsonl_tolerates_kill_mid_write(tmp_path):
         path.write_bytes(data[:cut])
         got = [r["i"] for r in read_jsonl(path)]
         assert got == list(range(len(got)))
+    path.write_bytes(data[:-8] + bytes(4096))  # a reboot: no trailer, zeros where data was lost
+    assert [r["i"] for r in read_jsonl(path)] == list(range(100))
     path.write_bytes(data)
     assert len(list(read_jsonl(path))) == 100
 

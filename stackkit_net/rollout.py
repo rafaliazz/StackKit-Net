@@ -3,7 +3,8 @@
 - `distill`: the big network's policy logits for every candidate of the packed teacher data,
   cached per chunk (float16 .npy, resumable), so a tiny rollout can imitate the network.
 - `train`: a rollout (B) net streamed over all chunks (bounded memory: one chunk at a time) on
-  target = alpha * softmax(net logits / temp) + (1 - alpha) * softmax(rating / tau).
+  target = alpha * softmax(net logits / temp) + (1 - alpha) * softmax(rating / tau); chunks with
+  ratings but no network logits (--ens dirs listed first, then e.g. self-play) use alpha = 0.
 - `table`: one validation table (top-1 vs the teacher, regret, blunders >= 15, KL) for several
   rollout files and StackRabbit's depth-0 fast eval, on the same positions: every validation
   position (pack.is_val, by game seed) of the given packed dirs.
@@ -57,7 +58,8 @@ class EnsTargets:
 
     def __init__(self, path, dirs, fallback: Path | None = None):
         """Dirs beyond the file's own (e.g. rollout DAgger chunks) take logits from the
-        `distill` cache dir `fallback`."""
+        `distill` cache dir `fallback`; without one they have none (get -> None: their ratings,
+        e.g. the own search's from self-play, are the target)."""
         z = np.load(path)
         own = [Path(x).name for x in z["dirs"]]
         if [Path(x).name for x in dirs][: len(own)] != own:
@@ -81,7 +83,7 @@ class EnsTargets:
 
     def get(self, chunk: Path) -> np.ndarray:
         if str(chunk) not in self.at:
-            return np.load(cache_path(self.fallback, chunk))
+            return None if self.fallback is None else np.load(cache_path(self.fallback, chunk))
         a, b = self.at[str(chunk)]
         return self.logp[a:b]
 
@@ -218,6 +220,8 @@ def train(model, dirs, cache: Path, epochs=4, alpha=1.0, temp=1.0, tau=4.9, lr=3
             teacher = not d["value_rated"] and not np.isnan(d["rating"]).any()
             rated = teacher or d["value_rated"]
             a_chunk = alpha if teacher else 1.0
+            if d["logits"] is None:  # no network target: the chunk's own ratings (alpha 0)
+                d["logits"], a_chunk = np.zeros_like(d["rating"]), 0.0
             if not rated:
                 d["rating"] = np.zeros_like(d["rating"])  # unused, but NaN must not reach the GPU
             use = ("bits", "cleared", "rating", "logits", "ncand", "off", "level", "next", "dt")
