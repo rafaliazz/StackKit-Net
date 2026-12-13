@@ -291,3 +291,23 @@ def test_resume_state_continues_after_the_saved_epoch(tmp_path):
     assert sched.last_epoch == 10 and sched.get_last_lr() == ref.get_last_lr()
     for p, q in zip(net.state_dict().values(), fresh.state_dict().values(), strict=True):
         assert torch.equal(p, q)
+
+
+def test_init_fine_tune_logs_epoch_0_and_each_round(tmp_path):
+    """--init: starts from the checkpoint (epoch 0 = its validation), logs val per round."""
+    import json
+
+    for name, rnd, base in (("teacher", 0, 0), ("selfplay", 7, 500)):
+        records, _, af = fake_records(80, seed=rnd)
+        recs = [r | {"seed": r["seed"] + base, "dagger_round": rnd} for r in records]
+        arrays, _ = pack.pack_records(recs, af)
+        (tmp_path / name).mkdir()
+        np.savez(tmp_path / name / "chunk-00000.npz", **arrays)
+    M.save(M.Net(channels=8, hidden=16), tmp_path / "init.pt")
+    dirs = [str(tmp_path / n) for n in ("teacher", "selfplay")]
+    train.main([*dirs, str(tmp_path / "run"), "--init", str(tmp_path / "init.pt"),
+                "--epochs", "1", "--val-frac", "0.5", "--device", "cpu", "--fp32"])  # fmt: skip
+    rows = [json.loads(x) for x in open(tmp_path / "run" / "log.jsonl")][1:]
+    assert [r["epoch"] for r in rows] == [0, 1]
+    assert all("r0_val_kl" in r and "r7_val_kl" in r for r in rows)
+    assert M.load(tmp_path / "run" / "best.pt").config["channels"] == 8

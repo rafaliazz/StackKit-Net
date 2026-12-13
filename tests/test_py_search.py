@@ -99,6 +99,29 @@ def test_leaf_inputs_match_hybrid(tmp_path):
         assert torch.equal(dt, torch.as_tensor(rec["dt"]))
 
 
+@pytest.mark.engine
+@pytest.mark.physics
+def test_explore_adds_sampled_firsts(tmp_path):
+    """explore=2: the same top-12 pairs plus one pair each for up to 2 first placements outside
+    the policy's top 8, all rated by playouts."""
+    from stackkit_net.py_search import OUTSIDE, PySearch
+
+    rollout, pv = torch_nets(tmp_path)
+    kw = dict(device="cpu", playouts=10, length=3)
+    base, ex = PySearch(rollout, pv, **kw), PySearch(rollout, pv, explore=2, **kw)
+    added = 0
+    for p in positions(10):
+        a, b = base(p), ex(p)
+        pa, pb = base.last["rec"]["pairs"], ex.last["rec"]["pairs"]
+        assert [x[0] for x in pb[: len(pa)]] == [x[0] for x in pa]
+        new = [x[0] for x in pb[len(pa) :]]
+        assert len(new) <= 2 and len(set(new)) == len(new)
+        assert not set(new) & set(base.last["rec"]["order"])
+        assert all(a[k] < OUTSIDE / 2 < b[k] == ex.last["ratings"][k] for k in new)
+        added += len(new)
+    assert added > 0
+
+
 @pytest.mark.trt
 def test_trt_engines_match_torch(tmp_path, monkeypatch):
     """TensorRT FP32 engines of the exported networks score as the torch graphs (float rounding)."""

@@ -334,6 +334,31 @@ def test_rollout_metrics_and_target():
     assert t[0, 2] == 0
 
 
+def test_rollout_trains_on_chunks_without_net_logits(tmp_path):
+    """--ens dirs first, then a dir it does not cover (self-play): that dir has no logits
+    (EnsTargets.get -> None) and trains on its own ratings."""
+    from test_model import fake_records
+
+    from stackkit_net.data import pack
+    from stackkit_net.own_search import Nnue2Rollout
+    from stackkit_net.rollout import EnsTargets, chunk_paths, train
+
+    dirs = [tmp_path / "teacher", tmp_path / "selfplay"]
+    for i, d in enumerate(dirs):
+        records, _, af = fake_records(40, seed=i)
+        arrays, _ = pack.pack_records([r | {"seed": r["seed"] + 100 * i} for r in records], af)
+        d.mkdir()
+        np.savez(d / "chunk-00000.npz", **arrays)
+    n = int(np.load(dirs[0] / "chunk-00000.npz")["ncand"].sum())
+    np.savez(tmp_path / "ens.npz", dirs=[str(dirs[0])], logp=np.zeros(n, np.float32))
+    ens = EnsTargets(tmp_path / "ens.npz", dirs)
+    assert ens.get(chunk_paths(dirs)[0]).shape == (n,) and ens.get(chunk_paths(dirs)[1]) is None
+    model = Nnue2Rollout(16, 8, 3)
+    before = [q.detach().clone() for q in model.parameters()]
+    train(model, dirs, ens, epochs=1, batch=8, regret_w=0.05)
+    assert any(not torch.equal(x, q) for x, q in zip(before, model.parameters(), strict=True))
+
+
 @pytest.mark.engine
 def test_wlog_emits_rollout_states(tmp_path):
     """Rollout "wlog": the states of the first 8 playouts per pair, each a legal position."""

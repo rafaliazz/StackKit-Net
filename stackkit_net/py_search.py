@@ -50,18 +50,22 @@ class PySearch:
     """The own search as an oracle-benchmark agent (callable) and a game agent (evaluate).
 
     rollout_kind: "learned" (the `rollout` network) or "sr" (StackRabbit's pickLockPlacement).
+    explore (self-play only, default 0): that many more first placements, sampled without
+    replacement from the policy's softmax over the firsts outside the top `firsts`, each searched
+    with one pair (its best second by policy), so the search can rate moves the shortlist misses.
     Threads may share `rollout`, `pv` (TrtNet is thread-safe) and `physics`."""
 
     def __init__(self, rollout, pv, rollout_kind: str = "learned", device: str = "cuda",
                  playouts: int = 400, length: int = 6, breadth: int = 12, firsts: int = 8,
-                 cap: int = 3, seed: int = 0, physics: Physics | None = None):  # fmt: skip
+                 cap: int = 3, seed: int = 0, physics: Physics | None = None,
+                 explore: int = 0):  # fmt: skip
         if rollout_kind not in ("learned", "sr"):
             raise ValueError(f"rollout_kind {rollout_kind!r}")
         self.rollout, self.pv, self.kind = rollout, pv, rollout_kind
         self.device = torch.device(device)
         self.ph = physics or Physics()
         self.playouts, self.length, self.breadth = playouts, length, breadth
-        self.firsts, self.cap, self.seed = firsts, cap, seed
+        self.firsts, self.cap, self.seed, self.explore = firsts, cap, seed, explore
         self.stats = dict.fromkeys(STATS, 0)
         self.last: dict = {}
 
@@ -125,7 +129,14 @@ class PySearch:
         logit, _ = self._pv(F["after"], feats, F["dt"])
         logits.update(zip(keys, map(float, logit), strict=True))
         lp1 = torch.as_tensor(logit).log_softmax(0).numpy()
-        keep = np.argsort(-lp1, kind="stable")[: self.firsts]
+        by_policy = np.argsort(-lp1, kind="stable")
+        keep, rest = by_policy[: self.firsts], by_policy[self.firsts :]
+        main = len(keep)
+        if self.explore and len(rest):
+            rng = np.random.default_rng([*position_seed(p, self.seed), 1])
+            pr = np.exp(lp1[rest] - lp1[rest].max())
+            pick = rng.choice(rest, min(self.explore, len(rest)), replace=False, p=pr / pr.sum())
+            keep = np.concatenate([keep, pick])
         k = len(keep)
         a1, r1 = ph.advance(
             np.full(k, addr, np.uint64), np.repeat(s0, k), F["placement"][keep], ROOT
@@ -148,7 +159,9 @@ class PySearch:
                     lp2 = torch.as_tensor(expected[at : at + c]).log_softmax(0).numpy()
                     joint += [(float(lp1[keep[j]] + v), j, i) for i, v in enumerate(lp2)]
                 at += c
-        chosen = select_pairs(joint, self.breadth, self.cap)
+        chosen = select_pairs([x for x in joint if x[1] < main], self.breadth, self.cap)
+        for j in range(main, k):  # explored firsts: their best pair (none if the next piece dies)
+            chosen += sorted((x for x in joint if x[1] == j), key=lambda x: -x[0])[:1]
         js = np.array([j for _, j, _ in chosen], dtype=np.int64)
         flat = (np.cumsum(counts) - counts)[js] + np.array([i for _, _, i in chosen], np.int64)
         s2, r2 = ph.advance(np.full(len(js), addr, np.uint64), a1[js], S["placement"][flat], ROOT)
@@ -159,6 +172,7 @@ class PySearch:
                 order.append(key)
             pairs.append([key, float(r), 1])
         self.last["second"] = [f"{r}|{x}|{y}" for r, x, y in S["key"][flat].tolist()]
+        self.last["explored"] = [keys[j] for j in keep[main:]]
         return pairs, order, s2
 
     def _playouts(self, addr: int, s2, seqs: np.ndarray) -> dict:
@@ -240,7 +254,7 @@ class PySearch:
                      ("rollout_gpu_s", rec["rollout_gpu_s"]), ("net_s", t3 - t2),
                      ("total_s", t3 - t0)):  # fmt: skip
             st[k] = st.get(k, 0) + v
-        self.last |= {"rec": rec, "leaf": leaf}
+        self.last |= {"rec": rec, "leaf": leaf, "ratings": ratings}
         return out
 
     __call__ = score
