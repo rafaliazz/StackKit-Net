@@ -121,7 +121,9 @@ class Search(Agent):
         """V(b | next piece p) for every afterstate b and each of the 7 pieces -> [7, M].
         One trunk pass for all b; the heads run on the 7 next-piece variants."""
         dev, m = self.device, len(bits)
-        pooled = self.model.pooled(unpack_boards(torch.as_tensor(bits, device=dev)))
+        pooled = self.model.pooled(
+            unpack_boards(torch.as_tensor(bits, device=dev)), torch.full((m,), tlen, device=dev)
+        )
         lt = torch.as_tensor
         cl = lt(cleared, device=dev).long()
         feats = torch.cat([

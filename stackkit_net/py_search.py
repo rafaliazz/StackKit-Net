@@ -29,6 +29,7 @@ from stackkit_net.own_search import (
     position_seed,
     sample_sequences,
     select_pairs,
+    tap_column,
 )
 from stackkit_net.physics import LEARNED, ROOT, SR, Physics
 
@@ -39,11 +40,17 @@ SHIFTS = torch.arange(9, -1, -1)  # bit 9 = column 0
 
 def load_nets(export_dir, fp16: bool = False, rollout_batch: int = 65536, pv_batch: int = 4800):
     """TensorRT engines of runs/export-style ONNX files: (rollout, policy/value)."""
+    import json
+
     from stackkit_net.trt import TrtNet
 
     d = Path(export_dir)
-    return (TrtNet(d / "rollout.onnx", rollout_batch, fp16),
-            TrtNet(d / "policy_value.onnx", pv_batch, fp16))  # fmt: skip
+    rollout = TrtNet(d / "rollout.onnx", rollout_batch, fp16)
+    # a v4 rollout's tap-speed inputs: "tap" in the manifest (str of a list, [] before v4)
+    rollout.tap = json.loads(
+        json.loads((d / "manifest.json").read_text())["rollout"].get("tap", "[]")
+    )
+    return rollout, TrtNet(d / "policy_value.onnx", pv_batch, fp16)
 
 
 class PySearch:
@@ -100,6 +107,10 @@ class PySearch:
         rep = lambda a: self._t(np.repeat(a, cnt))  # noqa: E731
         idx = nnue3_extras(cells, self._t(L["cleared"]), rep(band(level)), rep(nxt),
                            self._t(L["dt"], torch.float32))  # fmt: skip
+        if getattr(self.rollout, "tap", None):  # v4: + the game's tap speed
+            idx = torch.cat(
+                [idx, tap_column(self.rollout.tap, self._t(np.full(len(idx), self.tlen)))], 1
+            )
         s = self.rollout(cells.float(), idx).float()
         k, w = len(cnt), int(cnt.max())
         row = torch.repeat_interleave(torch.arange(k, device=s.device), self._t(cnt).to(s.device))
@@ -230,6 +241,7 @@ class PySearch:
         t0 = time.perf_counter()
         # `root` keeps the bytes at `addr` alive through the search
         root, addr, s0, _ = self.ph.root(p["board"], p["level"], p["lines"], p["timeline"])
+        self.tlen = len(p["timeline"])
         logits: dict = {}
         self.last = {}
         pairs, order, s2 = self._pairs(p, addr, s0, logits)

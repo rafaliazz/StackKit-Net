@@ -24,6 +24,7 @@ from stackkit_net.data.pack import DT_NAMES, candidates
 
 N_DT = len(DT_NAMES)
 N_FEAT = 7 + 3 + 3 + 5  # next piece, gravity class, level/lines/tap, lines cleared
+TLEN_COL = 7 + 3 + 2  # candidate_features column of timeline length / 6
 SHIFTS = torch.arange(7, -1, -1, dtype=torch.uint8)
 AUX = (DT_NAMES.index("holes"), DT_NAMES.index("max_height"))
 NES_POINTS = (0, 40, 100, 300, 1200)  # per clear of 0-4 lines, times (level + 1)
@@ -103,12 +104,13 @@ class Net(nn.Module):
         depth0: str = "",
         value_h: bool = False,
         reward: bool = False,
+        tap: tuple = (),
     ):
         super().__init__()
         self.config = dict(
             channels=channels, blocks=blocks, hidden=hidden, bins=bins, vmin=vmin, vmax=vmax,
             value=value, use_dt=use_dt, aux=aux, depth0=depth0, value_h=value_h, reward=reward,
-        )  # fmt: skip
+        ) | ({"tap": list(tap)} if tap else {})  # fmt: skip
         if depth0 not in ("", "input", "residual"):
             raise ValueError(f"depth0 must be '', 'input' or 'residual': {depth0!r}")
         self.depth0 = depth0
@@ -116,12 +118,16 @@ class Net(nn.Module):
         self.value_h = value_h  # stage 2: bins over h(discounted return), not ratings
         rows = torch.linspace(0, 1, 20)[:, None].expand(20, 10)  # absolute height plane
         self.register_buffer("planes", torch.stack([torch.ones(20, 10), rows])[None])
+        # tap speed: one constant input plane per timeline length in `tap` (one-hot)
+        self.register_buffer("tap", torch.as_tensor(list(tap), dtype=torch.long), persistent=False)
         self.register_buffer("dt_mean", torch.as_tensor(dt_mean or [0.0] * N_DT).float())
         self.register_buffer("dt_std", torch.as_tensor(dt_std or [1.0] * N_DT).float())
         width = (vmax - vmin) / bins
         self.register_buffer("centers", torch.linspace(vmin + width / 2, vmax - width / 2, bins))
         self.stem = nn.Sequential(
-            nn.Conv2d(3, channels, 3, padding=1, bias=False), nn.BatchNorm2d(channels), nn.ReLU()
+            nn.Conv2d(3 + len(tap), channels, 3, padding=1, bias=False),
+            nn.BatchNorm2d(channels),
+            nn.ReLU(),
         )
         self.trunk = nn.Sequential(*[Block(channels) for _ in range(blocks)])
         self.mlp = nn.Sequential(
@@ -138,11 +144,16 @@ class Net(nn.Module):
     def forward(self, boards, feats, dt, d0=None):
         """-> (policy logits [M], value output [M, bins] or [M, 1], aux [M, 2] or None).
         d0: [M] depth-0 rating minus the position's best depth-0 rating (<= 0)."""
-        return self.heads(self.pooled(boards), feats, dt, d0)
+        return self.heads(self.pooled(boards, tlen_of(feats)), feats, dt, d0)
 
-    def pooled(self, boards):
-        """Board trunk -> global average and max pooled features [M, 2 * channels]."""
-        x = torch.cat([boards, self.planes.expand(boards.shape[0], -1, -1, -1)], 1)
+    def pooled(self, boards, tlen=None):
+        """Board trunk -> global average and max pooled features [M, 2 * channels]. tlen [M]
+        (timeline lengths) is needed by nets with tap-speed planes."""
+        x = [boards, self.planes.expand(boards.shape[0], -1, -1, -1)]
+        if "tap" in self.config:
+            oh = (tlen.to(boards.device).long()[:, None] == self.tap).to(boards.dtype)
+            x.append(oh[:, :, None, None].expand(-1, -1, 20, 10))
+        x = torch.cat(x, 1)
         x = self.trunk(self.stem(x))
         return torch.cat([x.mean((2, 3)), x.amax((2, 3))], 1)
 
@@ -174,6 +185,22 @@ class Net(nn.Module):
             return h_inv(v) if self.value_h else v
         half = (self.vmax - self.vmin) / 2
         return out.float()[:, 0] * half + self.vmin + half
+
+
+def tlen_of(feats: torch.Tensor) -> torch.Tensor:
+    """Timeline lengths [M] back from candidate_features."""
+    return (feats[:, TLEN_COL].float() * 6).round().long()
+
+
+def add_tap(net: Net, tap) -> Net:
+    """`net` with tap-speed planes for the timeline lengths `tap`: their stem weights are zero, so
+    the new net computes exactly what `net` does until it is trained."""
+    new = Net(**(net.config | {"tap": list(tap)}))
+    state = net.state_dict()
+    w = state["stem.0.weight"]
+    state["stem.0.weight"] = torch.cat([w, w.new_zeros(w.shape[0], len(tap), *w.shape[2:])], 1)
+    new.load_state_dict(state)
+    return new.to(w.device)
 
 
 class LinearDT(nn.Module):

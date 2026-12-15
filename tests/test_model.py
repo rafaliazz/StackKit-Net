@@ -311,3 +311,40 @@ def test_init_fine_tune_logs_epoch_0_and_each_round(tmp_path):
     assert [r["epoch"] for r in rows] == [0, 1]
     assert all("r0_val_kl" in r and "r7_val_kl" in r for r in rows)
     assert M.load(tmp_path / "run" / "best.pt").config["channels"] == 8
+
+
+def test_tap_planes_start_as_the_init_net(tmp_path):
+    """add_tap: zero stem weights for the tap planes, so the outputs are the init net's; --tap
+    fine-tunes from --init with the planes (epoch 0 = the init net's validation)."""
+    import json
+
+    torch.manual_seed(0)
+    old = M.Net(channels=8, hidden=16).eval()
+    new = M.add_tap(old, [4, 6]).eval()
+    boards = (torch.rand(30, 1, 20, 10) < 0.4).float()
+    tlen = torch.tensor([4, 6] * 15)
+    feats = M.candidate_features(torch.arange(30) % 7, torch.full((30,), 19), torch.zeros(30),
+                                 tlen, torch.arange(30) % 5)  # fmt: skip
+    assert torch.equal(M.tlen_of(feats), tlen)
+    dt = torch.rand(30, M.N_DT)
+    with torch.no_grad():
+        assert all(
+            torch.equal(a, b)
+            for a, b in zip(old(boards, feats, dt)[:2], new(boards, feats, dt)[:2], strict=True)
+        )
+        new.stem[0].weight[:, 3:] += 1  # the planes do reach the trunk
+        assert not torch.equal(old(boards, feats, dt)[0], new(boards, feats, dt)[0])
+
+    records, _, af = fake_records(80)
+    recs = [r | {"timeline": "X..." if r["seed"] % 2 else "X....."} for r in records]
+    arrays, _ = pack.pack_records(recs, af)
+    (tmp_path / "d").mkdir()
+    np.savez(tmp_path / "d" / "chunk-00000.npz", **arrays)
+    M.save(old, tmp_path / "init.pt")
+    for run, extra in (("plain", []), ("tap", ["--tap"])):
+        train.main([str(tmp_path / "d"), str(tmp_path / run), "--init", str(tmp_path / "init.pt"),
+                    "--epochs", "1", "--val-frac", "0.5", "--device", "cpu", "--fp32",
+                    *extra])  # fmt: skip
+    first = [json.loads(open(tmp_path / r / "log.jsonl").readlines()[1]) for r in ("plain", "tap")]
+    assert first[0]["epoch"] == 0 and first[0]["val_kl"] == first[1]["val_kl"]
+    assert M.load(tmp_path / "tap" / "best.pt").config["tap"] == [4, 6]
