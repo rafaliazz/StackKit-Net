@@ -22,6 +22,9 @@ architecture flags are ignored); optimizer and LR schedule start fresh, and epoc
 validation before training. With several rounds in the val split (teacher data, DAgger rounds,
 self-play), every epoch also logs the validation of each round as r<ROUND>_val_*.
 
+--tap gives the net tap-speed input planes (one-hot over the timeline lengths in the data,
+model.add_tap); with --init their weights start at zero, so training starts from the init net.
+
 Usage: python -m stackkit_net.nn.train PACKED [PACKED ...] RUN [--channels 32] [--epochs 10] ...
 """
 
@@ -200,12 +203,12 @@ def autocast(a):
     return torch.autocast("cuda", torch.bfloat16, enabled=a.device == "cuda" and not a.fp32)
 
 
-def build(a, dt_mean, dt_std):
+def build(a, dt_mean, dt_std, tap=()):
     if a.arch == "linear":
         return M.LinearDT(dt_mean, dt_std)
     return M.Net(
         a.channels, a.blocks, a.hidden, a.bins, a.vmin, a.vmax, a.value, not a.no_dt, a.aux > 0,
-        dt_mean, dt_std, a.depth0,
+        dt_mean, dt_std, a.depth0, tap=tap,
     )  # fmt: skip
 
 
@@ -261,6 +264,7 @@ def parse(argv=None):
         "--gpu-mem-gb", type=float, default=3.5, help="cap on the CUDA cache; see cap_gpu_memory"
     )
     ap.add_argument("--init", type=Path, help="fine-tune from this checkpoint")
+    ap.add_argument("--tap", action="store_true", help="tap-speed input planes (see module doc)")
     ap.add_argument(
         "--resume",
         action="store_true",
@@ -342,9 +346,18 @@ def main(argv=None) -> None:
         else sample_weights(d["height"][tr_idx], gap[tr_idx], a.close_gap, a.close_boost)
     )
     weights = torch.as_tensor(weights, device=a.device)
+    tap = sorted(np.unique(d["tlen"]).tolist()) if a.tap else []
     del d, gap  # training reads only the device copies; frees ~1.1 GB of host RAM at 1M
 
-    net = M.load(a.init, a.device).train() if a.init else build(a, dt_mean, dt_std).to(a.device)
+    if a.init:
+        net = M.load(a.init, a.device)
+        if tap and net.config.get("tap") not in (None, tap):
+            raise SystemExit(f"{a.init} has tap {net.config['tap']}, the data {tap}")
+        if tap and not net.config.get("tap"):
+            net = M.add_tap(net, tap)
+        net.train()
+    else:
+        net = build(a, dt_mean, dt_std, tap).to(a.device)
 
     def validate() -> dict:
         row = evaluate(net, valid, a)

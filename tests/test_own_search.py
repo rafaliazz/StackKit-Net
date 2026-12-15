@@ -334,7 +334,8 @@ def test_rollout_metrics_and_target():
     assert t[0, 2] == 0
 
 
-def test_rollout_trains_on_chunks_without_net_logits(tmp_path):
+@pytest.mark.parametrize("version", [3, 4])
+def test_rollout_trains_on_chunks_without_net_logits(tmp_path, version):
     """--ens dirs first, then a dir it does not cover (self-play): that dir has no logits
     (EnsTargets.get -> None) and trains on its own ratings."""
     from test_model import fake_records
@@ -353,7 +354,7 @@ def test_rollout_trains_on_chunks_without_net_logits(tmp_path):
     np.savez(tmp_path / "ens.npz", dirs=[str(dirs[0])], logp=np.zeros(n, np.float32))
     ens = EnsTargets(tmp_path / "ens.npz", dirs)
     assert ens.get(chunk_paths(dirs)[0]).shape == (n,) and ens.get(chunk_paths(dirs)[1]) is None
-    model = Nnue2Rollout(16, 8, 3)
+    model = Nnue2Rollout(16, 8, version, [4, 6] if version == 4 else ())
     before = [q.detach().clone() for q in model.parameters()]
     train(model, dirs, ens, epochs=1, batch=8, regret_w=0.05)
     assert any(not torch.equal(x, q) for x, q in zip(before, model.parameters(), strict=True))

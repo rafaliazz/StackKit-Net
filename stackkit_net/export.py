@@ -1,7 +1,7 @@
 """Exports of the own-search networks for in-process inference (ONNX Runtime in own_search.cpp)
 and as plain weights (safetensors with a manifest).
 
-- Rollout (`own-rollout nnue 2/3` file) -> ONNX: inputs `cells` float32 [N, 200] (0/1, row-major,
+- Rollout (`own-rollout nnue 2/3/4` file) -> ONNX: inputs `cells` float32 [N, 200] (0/1, row-major,
   row 0 = top) and `idx` int64 [N, n_extras] (the active non-cell inputs, own_search.cpp
   v3Inputs order); output `score` float32 [N]. The first layer uses the driver's int16-quantized
   weights (as float), so in float32 its sums are exact.
@@ -72,7 +72,8 @@ class RolloutGraph(nn.Module):
     def __init__(self, path):
         super().__init__()
         net = load_nnue2(path)
-        self.n_in = NNUE2_IN if net["version"] == 2 else NNUE3_IN
+        self.n_in = NNUE2_IN if net["version"] == 2 else NNUE3_IN + len(net["tap"])
+        self.tap = net["tap"]  # v4: timeline lengths of its tap-speed inputs (idx's last column)
 
         def f(a):
             return nn.Parameter(torch.as_tensor(np.asarray(a, np.float32)), requires_grad=False)
@@ -82,7 +83,9 @@ class RolloutGraph(nn.Module):
         if self.h2:
             self.w2, self.b2 = f(net["w2"].T), f(net["b2"])
         self.wo, self.bo = f(net["wo"]), f(np.float32(net["bo"]).reshape(1))
-        self.meta = {k: net[k] for k in ("version", "h1", "h2", "qs")} | {"inputs": self.n_in}
+        self.meta = {k: net[k] for k in ("version", "h1", "h2", "qs", "tap")} | {
+            "inputs": self.n_in
+        }
 
     def forward(self, cells, idx):
         n = cells.shape[0]
@@ -127,7 +130,7 @@ def export_all(out: Path, rollout, ckpt) -> dict:
     r = RolloutGraph(rollout)
     ex = (
         torch.zeros(4, 200),
-        torch.full((4, 51 if r.n_in == NNUE3_IN else 23), 205, dtype=torch.long),
+        torch.full((4, 23 if r.n_in == NNUE2_IN else 51 + bool(r.tap)), 205, dtype=torch.long),
     )
     export_onnx(r, ex, ("cells", "idx"), ("score",), out / "rollout.onnx")
     tensors = {k: v.detach().numpy() for k, v in r.named_parameters()}

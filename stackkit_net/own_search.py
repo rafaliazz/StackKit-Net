@@ -226,6 +226,19 @@ DT_BUCKETS = ((1, 20), (1, 17), (2, 40), (2, 40), (1, 40), (1, 40), (2, 40), (1,
 V3_CLEARED = V3_DT + sum(n for _, n in DT_BUCKETS)
 V3_BAND, V3_NEXT = V3_CLEARED + 5, V3_CLEARED + 8
 NNUE3_IN = V3_NEXT + 7
+NNUE4_HEADER = "own-rollout nnue 4"
+# v4 inputs: v3's, then the tap speed: one-hot over the file's timeline lengths (e.g. 4 = "X...",
+# 6 = "X....."), at NNUE3_IN + i. Read by the Python search (py_search) only, not the C++ driver.
+
+
+def tap_column(tap, tlen) -> torch.Tensor:
+    """[n, 1] index of the v4 input of each timeline length in `tlen` ([n] or a scalar)."""
+    tap = torch.as_tensor(list(tap), device=getattr(tlen, "device", None))
+    tlen = torch.as_tensor(tlen, device=tap.device).reshape(-1, 1)
+    hit = tlen == tap
+    if not hit.any(1).all():
+        raise ValueError(f"timeline length outside the rollout's {tap.tolist()}")
+    return (NNUE3_IN + hit.long().argmax(1, keepdim=True)).long()
 
 
 def nnue3_extras(cells, cleared, bands, nxt, dt) -> torch.Tensor:
@@ -252,23 +265,26 @@ class Nnue2Rollout(nn.Module):
     h2 = 0 drops the middle layer. version 2 (cells, heights, holes) or 3 (+ neighbour
     differences, wells, bucketed D-T features of the placement; forward needs dt)."""
 
-    def __init__(self, h1: int = 256, h2: int = 32, version: int = 2):
+    def __init__(self, h1: int = 256, h2: int = 32, version: int = 2, tap=()):
         super().__init__()
-        self.h1, self.h2, self.version = h1, h2, version
-        self.l1 = nn.Linear(NNUE2_IN if version == 2 else NNUE3_IN, h1)
+        self.h1, self.h2, self.version, self.tap = h1, h2, version, list(tap)
+        if (version == 4) != bool(self.tap):
+            raise ValueError("version 4 (and only 4) takes the timeline lengths `tap`")
+        self.l1 = nn.Linear(NNUE2_IN if version == 2 else NNUE3_IN + len(self.tap), h1)
         self.l2 = nn.Linear(h1, h2) if h2 else None
         self.out = nn.Linear(h2 or h1, 1)
 
-    def extras(self, cells, cleared, bands, nxt, dt=None):
+    def extras(self, cells, cleared, bands, nxt, dt=None, tlen=None):
         if self.version == 2:
             return nnue2_extras(cells, cleared, bands, nxt)
-        return nnue3_extras(cells, cleared, bands, nxt, dt)
+        idx = nnue3_extras(cells, cleared, bands, nxt, dt)
+        return torch.cat([idx, tap_column(self.tap, tlen)], 1) if self.tap else idx
 
-    def forward(self, cells, cleared, bands, nxt, dt=None):
+    def forward(self, cells, cleared, bands, nxt, dt=None, tlen=None):
         # cells densely, the one-hot extras as a sum of weight rows (no dense input matrix)
         w = self.l1.weight.T
         x = cells.float() @ w[:200] + self.l1.bias
-        idx = self.extras(cells, cleared, bands, nxt, dt)
+        idx = self.extras(cells, cleared, bands, nxt, dt, tlen)
         x = torch.relu(x + nn.functional.embedding_bag(idx, w, mode="sum"))
         if self.l2 is not None:
             x = torch.relu(self.l2(x))
@@ -284,18 +300,27 @@ def export_nnue2(model: Nnue2Rollout, path) -> None:
         rows += [*g(model.l2.weight), g(model.l2.bias)]
     rows += [g(model.out.weight)[0], g(model.out.bias)]
     text = "\n".join(" ".join(f"{v:.9g}" for v in np.asarray(r, np.float32)) for r in rows)
-    head, n_in = (NNUE2_HEADER, NNUE2_IN) if model.version == 2 else (NNUE3_HEADER, NNUE3_IN)
-    Path(path).write_text(f"{head}\n{model.h1} {model.h2} {n_in}\n{text}\n")
+    head, n_in = {2: (NNUE2_HEADER, NNUE2_IN), 3: (NNUE3_HEADER, NNUE3_IN),
+                  4: (NNUE4_HEADER, NNUE3_IN + len(model.tap))}[model.version]  # fmt: skip
+    tap = f" {','.join(map(str, model.tap))}" if model.tap else ""  # v4: "h1 h2 inputs tap"
+    Path(path).write_text(f"{head}\n{model.h1} {model.h2} {n_in}{tap}\n{text}\n")
 
 
 def load_nnue2(path) -> dict:
-    """An `own-rollout nnue 2` or `nnue 3` file."""
+    """An `own-rollout nnue 2`, `nnue 3` or `nnue 4` file."""
     head, sizes, *rest = Path(path).read_text().splitlines()
-    versions = {NNUE2_HEADER: (2, NNUE2_IN), NNUE3_HEADER: (3, NNUE3_IN)}
+    versions = {
+        NNUE2_HEADER: (2, NNUE2_IN),
+        NNUE3_HEADER: (3, NNUE3_IN),
+        NNUE4_HEADER: (4, NNUE3_IN),
+    }
     if head.strip() not in versions:
-        raise ValueError(f"{path}: expected an nnue 2 or 3 header, got {head!r}")
+        raise ValueError(f"{path}: expected an nnue 2, 3 or 4 header, got {head!r}")
     version, want_in = versions[head.strip()]
-    h1, h2, n_in = map(int, sizes.split())
+    h1, h2, n_in, *tap = sizes.split()
+    h1, h2, n_in = int(h1), int(h2), int(n_in)
+    tap = [int(x) for x in tap[0].split(",")] if tap else []
+    want_in += len(tap)
     if n_in != want_in:
         raise ValueError(f"{path}: {n_in} inputs, this version reads {want_in}")
     v = np.array([float(x) for r in rest for x in r.split()], dtype=np.float32)
@@ -310,7 +335,7 @@ def load_nnue2(path) -> dict:
         at += n
         return out.reshape(shape) if shape else out
 
-    net = {"version": version, "h1": h1, "h2": h2, "w1": take(n_in * h1, (n_in, h1)),
+    net = {"version": version, "h1": h1, "h2": h2, "tap": tap, "w1": take(n_in * h1, (n_in, h1)),
            "b1": take(h1)}  # fmt: skip
     if h2:
         net["w2"], net["b2"] = take(h2 * h1, (h2, h1)), take(h2)
@@ -319,8 +344,9 @@ def load_nnue2(path) -> dict:
     return net
 
 
-def nnue2_scores(net: dict, cells, cleared, level, nxt, dt=None) -> np.ndarray:
-    """The C++ rollout v2/v3's scores (float32); v3 needs the raw D-T features `dt`."""
+def nnue2_scores(net: dict, cells, cleared, level, nxt, dt=None, tlen=None) -> np.ndarray:
+    """The C++ rollout v2/v3's scores (float32); v3 needs the raw D-T features `dt`, v4 (same
+    arithmetic, Python only) also the timeline length `tlen`."""
     n = len(cleared)
     t = torch.as_tensor
     cells = t(np.asarray(cells)).reshape(n, 200)
@@ -330,6 +356,10 @@ def nnue2_scores(net: dict, cells, cleared, level, nxt, dt=None) -> np.ndarray:
         idx = nnue2_extras(*args)
     else:
         idx = nnue3_extras(*args, t(np.asarray(dt, dtype=np.float32)))
+        if net["tap"]:
+            idx = torch.cat(
+                [idx, tap_column(net["tap"], t(np.broadcast_to(tlen, n).astype(np.int64)))], 1
+            )
     w1 = t(net["w1"])
     with torch.no_grad():
         h = cells.float() @ w1[:200] + nn.functional.embedding_bag(idx, w1, mode="sum")
@@ -788,7 +818,7 @@ class OwnSearch:
         """Policy logits of one board batch under several feature sets (trunk runs once)."""
         with self.lock:
             dev = next(self.net.parameters()).device
-            pooled = self.net.pooled(boards.to(dev))
+            pooled = self.net.pooled(boards.to(dev), M.tlen_of(feats_list[0]))
             dt = dt.to(dev)
             return [self.net.heads(pooled, f.to(dev), dt)[0].float().cpu().numpy()
                     for f in feats_list]  # fmt: skip

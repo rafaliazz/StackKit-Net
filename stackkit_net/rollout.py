@@ -224,7 +224,18 @@ def train(model, dirs, cache: Path, epochs=4, alpha=1.0, temp=1.0, tau=4.9, lr=3
                 d["logits"], a_chunk = np.zeros_like(d["rating"]), 0.0
             if not rated:
                 d["rating"] = np.zeros_like(d["rating"])  # unused, but NaN must not reach the GPU
-            use = ("bits", "cleared", "rating", "logits", "ncand", "off", "level", "next", "dt")
+            use = (
+                "bits",
+                "cleared",
+                "rating",
+                "logits",
+                "ncand",
+                "off",
+                "level",
+                "next",
+                "dt",
+                "tlen",
+            )
             g = {k: torch.as_tensor(np.ascontiguousarray(d[k])).to(device) for k in use}
             g["cleared"], g["ncand"] = g["cleared"].long(), g["ncand"].long()
             cmax = int(g["ncand"].max())
@@ -234,7 +245,11 @@ def train(model, dirs, cache: Path, epochs=4, alpha=1.0, temp=1.0, tau=4.9, lr=3
                 bands = band_t(g["level"][b].long().repeat_interleave(g["ncand"][b]))
                 args = (cells, g["cleared"][ci], bands)
                 if isinstance(model, Nnue2Rollout):
-                    args += (g["next"][b].long().repeat_interleave(g["ncand"][b]), g["dt"][ci])
+                    args += (
+                        g["next"][b].long().repeat_interleave(g["ncand"][b]),
+                        g["dt"][ci],
+                        g["tlen"][b].long().repeat_interleave(g["ncand"][b]),
+                    )
                 s = spread(model(*args), mask)
                 tg = target(spread(g["rating"][ci], mask), spread(g["logits"][ci], mask), mask,
                             a_chunk, temp, tau)  # fmt: skip
@@ -249,6 +264,11 @@ def train(model, dirs, cache: Path, epochs=4, alpha=1.0, temp=1.0, tau=4.9, lr=3
                 total, steps = total + loss.item(), steps + 1
         log(f"epoch {ep + 1}/{epochs}: train loss {total / max(steps, 1):.4f}, "
             f"{(time.monotonic() - t0) / 60:.1f} min")  # fmt: skip
+
+
+def data_tap(dirs) -> list[int]:
+    """The timeline lengths in the packed dirs."""
+    return sorted(set().union(*(np.unique(np.load(p)["tlen"]).tolist() for p in chunk_paths(dirs))))
 
 
 def band_t(level: torch.Tensor) -> torch.Tensor:
@@ -266,6 +286,7 @@ def val_set(dirs, cache: Path | None, val_frac=0.05) -> dict:
         part = {k: d[k][cm] for k in (*CAND, "depth0") + (("logits",) if cache else ())}
         part["ncand"], part["level_c"] = d["ncand"][sel], np.repeat(d["level"], d["ncand"])[cm]
         part["next_c"] = np.repeat(d["next"], d["ncand"])[cm]
+        part["tlen_c"] = np.repeat(d["tlen"], d["ncand"])[cm]
         parts.append(part)
     vs = {k: np.concatenate([q[k] for q in parts]) for k in parts[0]}
     vs["off"] = np.concatenate([[0], np.cumsum(vs["ncand"], dtype=np.int64)[:-1]])
@@ -304,11 +325,12 @@ def file_scores(path, vs: dict) -> np.ndarray:
         return np.concatenate([nnue_scores(net, cells_of({"bits": vs["bits"][i : i + 30_000]}),
                                            cl[i : i + 30_000], vs["level_c"][i : i + 30_000])
                                for i in range(0, len(cl), 30_000)])  # fmt: skip
-    if head in ("own-rollout nnue 2", "own-rollout nnue 3"):
+    if head in ("own-rollout nnue 2", "own-rollout nnue 3", "own-rollout nnue 4"):
         net, k = load_nnue2(path), 20_000
         return np.concatenate([nnue2_scores(net, cells_of({"bits": vs["bits"][i : i + k]}),
                                             cl[i : i + k], vs["level_c"][i : i + k],
-                                            vs["next_c"][i : i + k], vs["dt"][i : i + k])
+                                            vs["next_c"][i : i + k], vs["dt"][i : i + k],
+                                            vs["tlen_c"][i : i + k])
                                for i in range(0, len(cl), k)])  # fmt: skip
     raise ValueError(f"{path}: unknown rollout kind {head!r}")
 
@@ -431,7 +453,12 @@ def main(argv=None) -> None:
     d.add_argument("cache", type=Path)
     t = sub.add_parser("train")
     t.add_argument("out", type=Path)
-    t.add_argument("--kind", choices=("nnue1", "nnue2", "nnue3"), default="nnue1")
+    t.add_argument(
+        "--kind",
+        choices=("nnue1", "nnue2", "nnue3", "nnue4"),
+        default="nnue1",
+        help="nnue4 = nnue3 + tap speed (one-hot over the data's timeline lengths)",
+    )
     t.add_argument("--hidden", type=int, default=64, help="nnue1 hidden, nnue2 accumulator width")
     t.add_argument("--h2", type=int, default=32, help="nnue2 middle layer (0 = none)")
     t.add_argument("--epochs", type=int, default=4)
@@ -473,7 +500,9 @@ def main(argv=None) -> None:
         model = (
             NnueRollout(a.hidden)
             if a.kind == "nnue1"
-            else Nnue2Rollout(a.hidden, a.h2, int(a.kind[-1]))
+            else Nnue2Rollout(
+                a.hidden, a.h2, int(a.kind[-1]), data_tap(a.packed) if a.kind == "nnue4" else ()
+            )
         )
         t0 = time.monotonic()
         train(

@@ -145,3 +145,30 @@ def test_trt_engines_match_torch(tmp_path, monkeypatch):
     with torch.no_grad():
         lr, vr = PolicyValueGraph(tmp_path / "net.pt")(boards, feats, dt)
     assert torch.allclose(lo.cpu(), lr, atol=1e-3) and torch.allclose(vo.cpu(), vr, atol=1e-2)
+
+
+@pytest.mark.physics
+def test_zero_tap_inputs_search_as_the_plain_nets(tmp_path):
+    """Tap-speed inputs with zero weights (v4 rollout, add_tap net): the same choices and ratings
+    as the plain nets they came from."""
+    from stackkit_net.export import PolicyValueGraph, RolloutGraph
+    from stackkit_net.own_search import Nnue2Rollout, export_nnue2
+    from stackkit_net.py_search import PySearch
+
+    rollout, pv = torch_nets(tmp_path)
+    m3, _ = random_nnue2(tmp_path / "r.txt", 0, 32, 8, version=3)
+    m4 = Nnue2Rollout(32, 8, 4, [4, 6])
+    state = m3.state_dict()
+    state["l1.weight"] = torch.cat([state["l1.weight"], torch.zeros(32, 2)], 1)
+    m4.load_state_dict(state)
+    export_nnue2(m4, tmp_path / "r4.txt")
+    g = RolloutGraph(tmp_path / "r4.txt").double()
+    rollout4 = lambda c, i: g(c.double(), i)  # noqa: E731
+    rollout4.tap = g.tap
+    M.save(M.add_tap(M.load(tmp_path / "net.pt"), [4, 6]), tmp_path / "net4.pt")
+    pv4 = PolicyValueGraph(tmp_path / "net4.pt").eval()
+    kw = dict(device="cpu", playouts=20, length=3)
+    a, b = PySearch(rollout, pv, "learned", **kw), PySearch(rollout4, pv4, "learned", **kw)
+    for p in positions(10):
+        assert a(p) == b(p), p
+        assert a.last["ratings"] == b.last["ratings"]
